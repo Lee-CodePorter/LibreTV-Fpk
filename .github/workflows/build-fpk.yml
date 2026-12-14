@@ -1,0 +1,274 @@
+name: Build LibreTV FPK
+
+# 上游 LibreSpark/LibreTV 有新版本时，自动重放飞牛适配补丁 → 云端构建 → 打包 fpk 并发布。
+#
+# 触发方式：
+#   - schedule：每天定时检查一次上游最新 Release（公开仓库 Actions 完全免费）
+#   - workflow_dispatch：手动触发，可指定 tag 或强制重建
+#   - repository_dispatch：可选，配合上游 Webhook 实时触发（type: upstream-release）
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '上游 tag（留空 = 最新 Release）'
+        required: false
+        default: ''
+      force:
+        description: '已构建过也强制重建'
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [upstream-release]
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM_REPO: LibreSpark/LibreTV
+  APP_NAME: libretv
+  # 飞牛统一网关子路径（构建期注入 Next.js basePath）；留空即为原生根路径构建
+  NEXT_PUBLIC_BASE_PATH: /app/libretv
+  NEXT_TELEMETRY_DISABLED: '1'
+  NODE_VERSION: '22'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    concurrency:
+      group: build-fpk
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout 补丁仓库
+        uses: actions/checkout@v4
+
+      - name: 解析上游版本
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.upstream_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)
+          fi
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "::error::无法解析上游 tag"; exit 1
+          fi
+          VER="${TAG#v}"
+          PATCH_SHA=$(cat patches/*.patch | sha256sum | cut -d' ' -f1)
+          echo "tag=$TAG"     >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+          echo "上游版本：$VER（$TAG），补丁指纹：${PATCH_SHA:0:12}"
+          {
+            echo "### LibreTV FPK 构建"
+            echo "- 上游版本：\`$TAG\`"
+            echo "- 补丁指纹：\`${PATCH_SHA:0:12}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 判断该版本是否已构建
+        id: skip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER="${{ steps.upstream.outputs.version }}"
+          PATCH_SHA="${{ steps.upstream.outputs.patch_sha }}"
+          FORCE="${{ inputs.force || false }}"
+          REL_TAG="fpk-v${VER}"
+          if [ "$FORCE" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; echo "强制重建"; exit 0
+          fi
+          BODY=$(gh release view "$REL_TAG" --repo "${{ github.repository }}" --json body --jq .body 2>/dev/null || true)
+          if echo "$BODY" | grep -q "patch-sha: ${PATCH_SHA}"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "已存在 $REL_TAG 且补丁未变，跳过构建"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "需要构建 $REL_TAG"
+          fi
+
+      - name: Clone 上游源码
+        if: steps.skip.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ steps.upstream.outputs.tag }}" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+          cd upstream
+          git config --local core.autocrlf false
+          echo "上游提交：$(git rev-parse --short HEAD) $(git log -1 --pretty=%s)"
+
+      - name: Setup Node
+        if: steps.skip.outputs.build == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: upstream/package-lock.json
+
+      - name: 应用飞牛适配补丁
+        if: steps.skip.outputs.build == 'true'
+        id: patch
+        run: |
+          set -euo pipefail
+          cd upstream
+          git config --local core.autocrlf false
+          # 0001：子路径 / 统一网关 / Cookie 作用域等部署适配（基础层）
+          # 0002：与网关无关的上游 Bug 修复（依赖 0001 新增的 base-path.ts）
+          for p in ../patches/0001-*.patch ../patches/0002-*.patch; do
+            echo "==> 应用 $(basename "$p")"
+            if ! git apply --verbose "$p"; then
+              echo "::error::补丁 $(basename "$p") 与上游冲突"
+              mkdir -p ../conflicts
+              git apply --reject "$p" 2>&1 | tail -n 40 || true
+              find . -name '*.rej' -print -exec sh -c 'echo "-----"; cat "$1"' _ {} \; \
+                > "../conflicts/$(basename "$p").rej.txt" 2>&1 || true
+              exit 1
+            fi
+          done
+          echo "两个补丁均已干净应用"
+
+      - name: 上传冲突现场（补丁失败时）
+        if: failure() && steps.patch.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: patch-conflicts
+          path: conflicts/
+          if-no-files-found: ignore
+
+      - name: 依赖安装
+        if: steps.skip.outputs.build == 'true'
+        working-directory: upstream
+        run: npm ci --no-audit --no-fund
+
+      - name: 类型检查
+        if: steps.skip.outputs.build == 'true'
+        working-directory: upstream
+        run: npm run typecheck
+
+      - name: 单元测试
+        if: steps.skip.outputs.build == 'true'
+        working-directory: upstream
+        run: npm test
+
+      - name: Next.js 生产构建
+        if: steps.skip.outputs.build == 'true'
+        working-directory: upstream
+        env:
+          DOCKER_BUILD: '1'
+        run: npm run build
+
+      - name: 生成应用图标
+        if: steps.skip.outputs.build == 'true'
+        env:
+          PIP_BREAK_SYSTEM_PACKAGES: '1'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check pillow
+          # 图标直接取上游官方 artwork，跟随上游品牌更新；缺失时脚本内置兜底
+          python3 scripts/make-icons.py \
+            --source upstream/public/icons/icon-512.png \
+            --fpk-dir ./fpk
+
+      - name: 组装 standalone 产物
+        if: steps.skip.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          bash scripts/make-standalone.sh upstream "out/libretv-standalone.tgz"
+
+      - name: 打包 fpk
+        if: steps.skip.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.upstream.outputs.version }}"
+          python3 scripts/build-fpk.py \
+            --fpk-dir ./fpk \
+            --standalone ./out/libretv-standalone.tgz \
+            --app-version "$VER" \
+            --upstream-tag "${{ steps.upstream.outputs.tag }}" \
+            --out "./out/${APP_NAME}-${VER}-all.fpk"
+          ( cd out && sha256sum "${APP_NAME}-${VER}-all.fpk" > "${APP_NAME}-${VER}-all.fpk.sha256" )
+          ls -lh out/
+
+      - name: 校验 fpk 结构
+        if: steps.skip.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.upstream.outputs.version }}"
+          FPK="out/${APP_NAME}-${VER}-all.fpk"
+          python3 scripts/verify-fpk.py "$FPK" "$VER"
+
+      - name: 发布 Release
+        if: steps.skip.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER="${{ steps.upstream.outputs.version }}"
+          TAG="${{ steps.upstream.outputs.tag }}"
+          PATCH_SHA="${{ steps.upstream.outputs.patch_sha }}"
+          REL_TAG="fpk-v${VER}"
+          TITLE="LibreTV v${VER} · 飞牛 FPK"
+          FPK="out/${APP_NAME}-${VER}-all.fpk"
+          SHA="out/${APP_NAME}-${VER}-all.fpk.sha256"
+          BODY="$(cat <<EOF
+          ## LibreTV v${VER} 飞牛 fnOS 原生应用包
+
+          - 上游仓库：[${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG})
+          - 安装方式：飞牛 **应用中心 → 手动安装** 选择下方的 \`.fpk\`
+          - 访问路径：统一网关 \`/app/libretv\`（如 \`http://<NAS_IP>:5666/app/libretv\`），也支持自定义端口直连 / Nginx 反代
+          - 数据目录：安装向导可选，支持中文与空格的绝对路径
+          - 构建时间：$(date -u '+%Y-%m-%d %H:%M UTC')
+
+          patch-sha: ${PATCH_SHA}
+          EOF
+          )"
+          if gh release view "$REL_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$REL_TAG" --repo "${{ github.repository }}" --title "$TITLE" --notes "$BODY"
+            gh release upload "$REL_TAG" "$FPK" "$SHA" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$REL_TAG" "$FPK" "$SHA" --repo "${{ github.repository }}" \
+              --title "$TITLE" --notes "$BODY"
+          fi
+          echo "已发布 $REL_TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${APP_NAME}-${VER}-all.fpk\` 已上传" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 补丁冲突时开 Issue 提醒
+        if: failure() && steps.patch.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER="${{ steps.upstream.outputs.version }}"
+          TITLE="上游 ${VER} 与飞牛补丁冲突，需要人工 rebase"
+          BODY="$(cat <<EOF
+          自动构建在应用补丁时失败，上游 \`${{ steps.upstream.outputs.tag }}\` 修改了补丁涉及的文件。
+
+          - 冲突现场：本次 Actions 运行产物 \`patch-conflicts\`（含 \`.rej\` 片段）
+          - 处理方式：更新 \`patches/\` 下的补丁使其适配新版本，然后重跑本工作流
+          EOF
+          )"
+          EXIST=$(gh issue list --repo "${{ github.repository }}" --state open --search "$TITLE in:title" --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -n "$EXIST" ] && [ "$EXIST" != "null" ]; then
+            gh issue comment "$EXIST" --repo "${{ github.repository }}" --body "$BODY"
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body "$BODY" || true
+          fi
+
+      - name: 汇总
+        if: always()
+        run: |
+          {
+            echo ""
+            echo "| 项目 | 结果 |"
+            echo "|---|---|"
+            echo "| 上游版本 | \`${{ steps.upstream.outputs.tag || '未解析' }}\` |"
+            echo "| 是否构建 | \`${{ steps.skip.outputs.build || 'unknown' }}\` |"
+            echo "| 补丁应用 | \`${{ steps.patch.outcome || 'skipped' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

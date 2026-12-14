@@ -1,0 +1,10 @@
+#!/bin/bash
+# 卸载前解除 .next/cache 软链接与网关 Socket，保护外部持久化目录
+if [ -n "${TRIM_APPDEST:-}" ]; then
+    if [ -L "${TRIM_APPDEST}/server/.next/cache" ]; then
+        unlink "${TRIM_APPDEST}/server/.next/cache" 2>/dev/null || true
+    fi
+    rm -f "${TRIM_APPDEST}/app.sock" 2>/dev/null || true
+fi
+rm -f "/var/apps/${TRIM_APPNAME:-libretv}/target/app.sock" 2>/dev/null || true
+exit 0

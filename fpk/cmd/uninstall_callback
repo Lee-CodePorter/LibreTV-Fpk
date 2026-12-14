@@ -1,0 +1,3 @@
+#!/bin/bash
+rm -f "/var/apps/${TRIM_APPNAME:-libretv}/target/app.sock" 2>/dev/null || true
+exit 0

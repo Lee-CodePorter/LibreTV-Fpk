@@ -1,0 +1,9 @@
+# 统一 LF：飞牛 FPK 的 cmd/* 脚本若带 CRLF 会在设备上执行成 `$'\r': command not found`，
+# patches/*.patch 也必须保持 LF（上游源码在 Linux 上检出为 LF，CRLF 会让 git apply 上下文不匹配）。
+* text=auto eol=lf
+*.patch text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.mjs text eol=lf
+manifest text eol=lf

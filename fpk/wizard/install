@@ -1,0 +1,99 @@
+[
+  {
+    "stepTitle": "访问与端口设置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "安装后将自动注册飞牛统一网关路径 <strong>/app/libretv</strong>，可直接通过 <strong>http://飞牛IP:5666/app/libretv/</strong> 访问，也支持通过下方自定义端口直连或 Nginx 反代。"
+      },
+      {
+        "type": "password",
+        "field": "password",
+        "label": "访问密码（PASSWORD，必填）",
+        "initValue": "",
+        "rules": [
+          {
+            "required": true,
+            "message": "请设置 LibreTV 访问密码"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "port",
+        "label": "监听端口（直连 / Nginx 反代用）",
+        "initValue": "8080",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入监听端口"
+          },
+          {
+            "pattern": "^([1-9][0-9]{3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+            "message": "无效端口，请输入 1000-65535 之间的整数"
+          }
+        ]
+      },
+      {
+        "type": "file",
+        "field": "data_dir",
+        "label": "数据与缓存存放路径（选填，点击选择目录）",
+        "directory": true,
+        "initValue": "",
+        "helpText": "用于存放配置文件（config.env）、运行缓存（cache）与日志（logs），支持在弹窗中新建目录；留空则默认存入飞牛应用数据目录，外部目录在卸载时会被保留。"
+      }
+    ]
+  },
+  {
+    "stepTitle": "数据源与推荐选项",
+    "items": [
+      {
+        "type": "radio",
+        "field": "recommend_source",
+        "label": "首页默认推荐数据源",
+        "initValue": "douban",
+        "options": [
+          {
+            "label": "豆瓣（电影 / 剧集分类）",
+            "value": "douban"
+          },
+          {
+            "label": "Bangumi（新番每日放送）",
+            "value": "bangumi"
+          },
+          {
+            "label": "影视热榜（60s API）",
+            "value": "hot-list"
+          }
+        ]
+      },
+      {
+        "type": "radio",
+        "field": "live_allow_private",
+        "label": "允许访问内网 IPTV 源（LIVE_ALLOW_PRIVATE）",
+        "initValue": "0",
+        "options": [
+          {
+            "label": "关闭（默认，维持 SSRF 安全防护）",
+            "value": "0"
+          },
+          {
+            "label": "开启（适用于局域网自建 IPTV / 组播转单播源）",
+            "value": "1"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "default_subscriptions",
+        "label": "预置订阅地址（选填，支持单个 URL 或 JSON 数组）",
+        "initValue": "",
+        "rules": [
+          {
+            "required": false
+          }
+        ]
+      }
+    ]
+  }
+]

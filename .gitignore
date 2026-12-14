@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+out/
+dist/
+upstream/
+conflicts/
+node_modules/
+
+# 图标由 scripts/make-icons.py 在构建期从上游 artwork 生成，不入库
+fpk/ICON.PNG
+fpk/ICON_256.PNG
+fpk/app/ui/images/

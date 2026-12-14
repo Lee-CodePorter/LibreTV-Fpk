@@ -1,0 +1,239 @@
+#!/bin/bash
+# LibreTV 飞牛 fnOS 生命周期主脚本（开发者：李书涵）
+# 用法: main {start|stop|restart|status}
+# 返回码: 0=成功/运行中  3=未运行  1=失败
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "${SCRIPT_DIR}/lib_config.sh"
+
+APP_NAME="${TRIM_APPNAME:-libretv}"
+APP_DIR="${TRIM_APPDEST}"
+SERVER_DIR="${APP_DIR}/server"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+GATEWAY_PREFIX="/app/libretv"
+# fnOS 统一网关固定识别 /var/apps/<app>/target/<gatewaySocket>
+SOCKET_PATH="/var/apps/${APP_NAME}/target/app.sock"
+LOG_MAX_BYTES=5242880
+
+export LANG="C.UTF-8"
+export LC_ALL="C.UTF-8"
+export PATH="/var/apps/nodejs_v22/target/bin:/var/apps/nodejs_v24/target/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
+
+if [ -z "${TRIM_PKGVAR}" ] || [ -z "${APP_DIR}" ]; then
+    echo "错误：TRIM_PKGVAR / TRIM_APPDEST 未设置" >&2
+    exit 1
+fi
+
+libretv_load_config
+LOG_DIR="${DATA_DIR}/logs"
+LOG_FILE="${LOG_DIR}/app.log"
+CACHE_DIR="${DATA_DIR}/cache"
+
+say() {
+    mkdir -p "${LOG_DIR}" 2>/dev/null || true
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "${LOG_FILE}" 2>/dev/null || true
+}
+
+fail_start() {
+    say "$1"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "${TRIM_TEMP_LOGFILE}"
+        tail -n 20 "${LOG_FILE}" >> "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+    fi
+    rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
+    exit 1
+}
+
+find_node() {
+    for p in /var/apps/nodejs_v22/target/bin/node /var/apps/nodejs_v24/target/bin/node; do
+        if [ -x "$p" ]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    command -v node 2>/dev/null
+}
+
+read_pid() {
+    [ -f "${PID_FILE}" ] || return 1
+    tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null
+}
+
+pid_is_ours() {
+    local pid="$1"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -r "/proc/${pid}/cmdline" ]; then
+        local cmd
+        cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)"
+        case "$cmd" in
+            *start.mjs*|*"${SERVER_DIR}"*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+is_running() {
+    local pid
+    pid="$(read_pid)" || return 1
+    pid_is_ours "$pid"
+}
+
+port_listening() {
+    local p="${1:-$PORT}"
+    if command -v ss >/dev/null 2>&1; then
+        ss -tlnH "sport = :${p}" 2>/dev/null | grep -q .
+        return $?
+    fi
+    return 1
+}
+
+prepare_dirs() {
+    mkdir -p "${TRIM_PKGVAR}" "${DATA_DIR}" "${CACHE_DIR}" "${LOG_DIR}" 2>/dev/null || true
+
+    # 将 Next.js .next/cache 软链接至持久化数据目录下的 cache/
+    if [ -d "${SERVER_DIR}/.next" ]; then
+        local cache_link="${SERVER_DIR}/.next/cache"
+        if [ -L "${cache_link}" ]; then
+            unlink "${cache_link}" 2>/dev/null || true
+        elif [ -d "${cache_link}" ]; then
+            cp -an "${cache_link}/." "${CACHE_DIR}/" 2>/dev/null || true
+            rm -rf "${cache_link}" 2>/dev/null || true
+        fi
+        ln -s "${CACHE_DIR}" "${cache_link}" 2>/dev/null || true
+    fi
+}
+
+start() {
+    if is_running; then
+        exit 0
+    fi
+
+    local node_bin
+    node_bin="$(find_node)"
+    if [ -z "${node_bin}" ] || [ ! -x "${node_bin}" ]; then
+        fail_start "错误：未找到 Node.js 运行环境，请在飞牛应用中心安装 Node.js v22"
+    fi
+
+    if [ ! -f "${SERVER_DIR}/start.mjs" ] || [ ! -f "${SERVER_DIR}/server.js" ]; then
+        fail_start "错误：未找到 LibreTV 服务入口文件（${SERVER_DIR}）"
+    fi
+
+    prepare_dirs
+
+    if port_listening "${PORT}"; then
+        fail_start "错误：端口 ${PORT} 已被其他程序占用，请在「应用设置」中更换监听端口"
+    fi
+
+    if [ -f "${LOG_FILE}" ] && [ "$(wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)" -gt "${LOG_MAX_BYTES}" ]; then
+        mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || : > "${LOG_FILE}"
+    fi
+
+    rm -f "${SOCKET_PATH}" 2>/dev/null || true
+
+    # 仅在非空时导出可选环境变量
+    export NODE_ENV="production"
+    export NEXT_TELEMETRY_DISABLED="1"
+    export HOSTNAME="0.0.0.0"
+    export PORT="${PORT}"
+    export GATEWAY_PREFIX="${GATEWAY_PREFIX}"
+    export SOCKET_PATH="${SOCKET_PATH}"
+    export PASSWORD="${PASSWORD}"
+    export PROXY_SECRET="${PROXY_SECRET}"
+    export DEFAULT_RECOMMEND_SOURCE="${DEFAULT_RECOMMEND_SOURCE:-douban}"
+    if [ "${LIVE_ALLOW_PRIVATE:-0}" = "1" ]; then
+        export LIVE_ALLOW_PRIVATE="1"
+    else
+        unset LIVE_ALLOW_PRIVATE
+    fi
+    if [ -n "${DEFAULT_SUBSCRIPTIONS:-}" ]; then
+        export DEFAULT_SUBSCRIPTIONS="${DEFAULT_SUBSCRIPTIONS}"
+    else
+        unset DEFAULT_SUBSCRIPTIONS
+    fi
+
+    cd "${SERVER_DIR}" || fail_start "错误：无法进入目录 ${SERVER_DIR}"
+    say "正在启动 LibreTV（端口=${PORT}，网关=${GATEWAY_PREFIX}，数据目录=${DATA_DIR}）..."
+
+    nohup "${node_bin}" "${SERVER_DIR}/start.mjs" >> "${LOG_FILE}" 2>&1 &
+    echo "$!" > "${PID_FILE}"
+
+    # 等待端口与网关 Socket 均就绪（最多 20 秒）
+    local i=0
+    while [ $i -lt 100 ]; do
+        sleep 0.2
+        is_running || break
+        if port_listening "${PORT}" && [ -S "${SOCKET_PATH}" ]; then
+            chmod 777 "${SOCKET_PATH}" 2>/dev/null || true
+            say "LibreTV 启动成功（PID=$(read_pid)，端口=${PORT}，Socket=${SOCKET_PATH}）"
+            exit 0
+        fi
+        i=$((i + 1))
+    done
+
+    if is_running && port_listening "${PORT}"; then
+        say "LibreTV HTTP 服务已启动（PID=$(read_pid)，端口=${PORT}）"
+        exit 0
+    fi
+
+    stop >/dev/null 2>&1 || true
+    fail_start "错误：LibreTV 启动超时或失败，请检查端口 ${PORT} 或查看日志 ${LOG_FILE}"
+}
+
+stop() {
+    if [ -f "${PID_FILE}" ]; then
+        local pid
+        pid="$(read_pid)"
+        if pid_is_ours "$pid"; then
+            # 同时找到其子进程 server.js，避免父进程强杀时遗留孤儿进程占用端口
+            local children=""
+            if [ -r "/proc/${pid}/task/${pid}/children" ]; then
+                children="$(cat "/proc/${pid}/task/${pid}/children" 2>/dev/null || true)"
+            fi
+            kill -TERM "$pid" 2>/dev/null || true
+            local i=0
+            while kill -0 "$pid" 2>/dev/null && [ $i -lt 32 ]; do
+                sleep 0.25
+                i=$((i + 1))
+            done
+            if pid_is_ours "$pid"; then
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+            for cpid in $children; do
+                if kill -0 "$cpid" 2>/dev/null; then
+                    kill -TERM "$cpid" 2>/dev/null || true
+                    sleep 0.5
+                    kill -KILL "$cpid" 2>/dev/null || true
+                fi
+            done
+            say "已停止 LibreTV（PID=${pid}）"
+        fi
+        rm -f "${PID_FILE}" 2>/dev/null || true
+    fi
+    # 等待监听端口彻底释放（最多 3 秒），防止紧接 restart 误报端口冲突
+    local w=0
+    while port_listening "${PORT}" && [ $w -lt 15 ]; do
+        sleep 0.2
+        w=$((w + 1))
+    done
+    rm -f "${SOCKET_PATH}" 2>/dev/null || true
+    return 0
+}
+
+status() {
+    if is_running; then
+        exit 0
+    fi
+    rm -f "${PID_FILE}" 2>/dev/null || true
+    exit 3
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; sleep 0.5; start ;;
+    status)  status ;;
+    *)       echo "用法: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

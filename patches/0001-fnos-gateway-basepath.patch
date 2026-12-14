@@ -1,0 +1,428 @@
+diff --git a/Dockerfile b/Dockerfile
+index 37fe68b..e389032 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -6,6 +6,8 @@ COPY package.json package-lock.json* ./
+ RUN npm ci --no-audit --no-fund
+ 
+ COPY . .
++ARG NEXT_PUBLIC_BASE_PATH=""
++ENV NEXT_PUBLIC_BASE_PATH=$NEXT_PUBLIC_BASE_PATH
+ ENV DOCKER_BUILD=1
+ ENV NEXT_TELEMETRY_DISABLED=1
+ RUN npm run build
+diff --git a/next.config.ts b/next.config.ts
+index 0802379..7212db9 100644
+--- a/next.config.ts
++++ b/next.config.ts
+@@ -14,14 +14,28 @@ function readAppVersion(): string {
+   }
+ }
+ 
++const basePath = (process.env.NEXT_PUBLIC_BASE_PATH || '').replace(/\/+$/, '');
++
+ const nextConfig: NextConfig = {
+-  // standalone 输出仅供 Docker 镜像构建使用（DOCKER_BUILD=1）；
++  // standalone 输出仅供 Docker / 飞牛原生打包使用（DOCKER_BUILD=1）；
+   // 本地 next start 在 standalone 模式下不受支持，故按环境切换
+   output: process.env.DOCKER_BUILD === '1' ? 'standalone' : undefined,
++  basePath: basePath || undefined,
+   reactStrictMode: true,
+-  env: { APP_VERSION: readAppVersion() },
++  env: { APP_VERSION: readAppVersion(), NEXT_PUBLIC_BASE_PATH: basePath },
+   // 采集站/豆瓣等上游地址在运行时由用户配置，构建期无法枚举，关闭图片优化改用 <img>
+   images: { unoptimized: true },
++  async redirects() {
++    if (!basePath) return [];
++    return [
++      {
++        source: '/',
++        destination: basePath,
++        basePath: false,
++        permanent: false,
++      },
++    ];
++  },
+ };
+ 
+ export default nextConfig;
+diff --git a/src/app/api/auth/route.ts b/src/app/api/auth/route.ts
+index 1282a16..24f819e 100644
+--- a/src/app/api/auth/route.ts
++++ b/src/app/api/auth/route.ts
+@@ -1,8 +1,31 @@
+ import { NextResponse } from 'next/server';
+ import { SESSION_COOKIE, checkRateLimit, sessionFromCookieHeader, signSession, checkPassword, clearRateLimit, isPasswordConfigured } from '@/lib/auth';
++import { BASE_PATH } from '@/lib/base-path';
+ 
+ export const runtime = 'nodejs';
+ 
++function resolveCookieSecure(req: Request): boolean {
++  // Cookie Secure 策略：COOKIE_SECURE 环境变量显式覆盖；否则按 x-forwarded-proto 推导。
++  // 不能依赖 req.url——Next.js Route Handler 中它是内部转发地址，并非用户侧的原始协议。
++  return process.env.COOKIE_SECURE === 'true'
++    ? true
++    : process.env.COOKIE_SECURE === 'false'
++      ? false
++      : (req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() ?? 'http') === 'https';
++}
++
++function resolveClientIp(req: Request): string {
++  // 默认仅信任单跳可信反代头；若未显式开启 TRUST_PROXY，取最末一个 XFF（由直连反代写入）防客户端伪造最左端 IP 绕过限流
++  const xff = req.headers.get('x-forwarded-for');
++  if (xff) {
++    const hops = xff.split(',').map((s) => s.trim()).filter(Boolean);
++    if (hops.length > 0) {
++      return process.env.TRUST_PROXY === 'leftmost' ? hops[0] : hops[hops.length - 1];
++    }
++  }
++  return req.headers.get('x-real-ip')?.trim() || 'unknown';
++}
++
+ export async function POST(req: Request) {
+   if (!isPasswordConfigured()) {
+     return NextResponse.json(
+@@ -11,7 +34,7 @@ export async function POST(req: Request) {
+     );
+   }
+ 
+-  const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || req.headers.get('x-real-ip') || 'unknown';
++  const ip = resolveClientIp(req);
+   if (!checkRateLimit(ip)) {
+     return NextResponse.json(
+       { success: false, error: '尝试次数过多，请 10 分钟后再试' },
+@@ -34,19 +57,13 @@ export async function POST(req: Request) {
+   clearRateLimit(ip);
+   const { token, expiresAt } = signSession();
+   const res = NextResponse.json({ success: true });
+-  // Cookie Secure 策略：COOKIE_SECURE 环境变量显式覆盖；否则按 x-forwarded-proto 推导。
+-  // 不能依赖 req.url——Next.js Route Handler 中它是内部转发地址，并非用户侧的原始协议。
+-  const secure = process.env.COOKIE_SECURE === 'true'
+-    ? true
+-    : process.env.COOKIE_SECURE === 'false'
+-      ? false
+-      : (req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() ?? 'http') === 'https';
++  const cookiePath = BASE_PATH || '/';
+   res.cookies.set(SESSION_COOKIE, token, {
+     httpOnly: true,
+     sameSite: 'lax',
+-    secure,
++    secure: resolveCookieSecure(req),
+     maxAge: Math.floor((expiresAt - Date.now()) / 1000),
+-    path: '/',
++    path: cookiePath,
+   });
+   return res;
+ }
+@@ -58,8 +75,15 @@ export async function GET(req: Request) {
+ }
+ 
+ /** DELETE：登出 */
+-export async function DELETE() {
++export async function DELETE(req: Request) {
+   const res = NextResponse.json({ success: true });
+-  res.cookies.set(SESSION_COOKIE, '', { httpOnly: true, maxAge: 0, path: '/' });
++  const cookiePath = BASE_PATH || '/';
++  res.cookies.set(SESSION_COOKIE, '', {
++    httpOnly: true,
++    sameSite: 'lax',
++    secure: resolveCookieSecure(req),
++    maxAge: 0,
++    path: cookiePath,
++  });
+   return res;
+ }
+diff --git a/src/app/layout.tsx b/src/app/layout.tsx
+index b453f66..fa6e94d 100644
+--- a/src/app/layout.tsx
++++ b/src/app/layout.tsx
+@@ -1,6 +1,7 @@
+ import type { Metadata, Viewport } from 'next';
+ import './globals.css';
+ import { Providers } from '@/components/providers';
++import { withBasePath } from '@/lib/base-path';
+ 
+ export const metadata: Metadata = {
+   title: {
+@@ -9,17 +10,17 @@ export const metadata: Metadata = {
+   },
+   description:
+     'LibreTV 是一个免费的在线视频搜索平台，无广告、安全，提供来自多个视频源的内容搜索与观看服务，无需注册即可使用。',
+-  manifest: '/manifest.webmanifest',
++  // manifest 由 src/app/manifest.ts 自动生成并注入带 basePath 的 <link rel="manifest">
+   // 图标与门户站（LibreTV-portal）同一套：同一张 artwork 导出的多尺寸 + 根目录 favicon.ico 兜底。
+   // 只声明单张 512 时，抓取端只能拿大图缩放，小尺寸下易糊、看起来「没填满」。
+   icons: {
+     icon: [
+-      { url: '/favicon.ico', sizes: '48x48' },
+-      { url: '/icons/icon-96.png', sizes: '96x96', type: 'image/png' },
+-      { url: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+-      { url: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
++      { url: withBasePath('/favicon.ico'), sizes: '48x48' },
++      { url: withBasePath('/icons/icon-96.png'), sizes: '96x96', type: 'image/png' },
++      { url: withBasePath('/icons/icon-192.png'), sizes: '192x192', type: 'image/png' },
++      { url: withBasePath('/icons/icon-512.png'), sizes: '512x512', type: 'image/png' },
+     ],
+-    apple: [{ url: '/icons/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
++    apple: [{ url: withBasePath('/icons/apple-touch-icon.png'), sizes: '180x180', type: 'image/png' }],
+   },
+ };
+ 
+diff --git a/src/app/manifest.ts b/src/app/manifest.ts
+index f460d2d..e2be737 100644
+--- a/src/app/manifest.ts
++++ b/src/app/manifest.ts
+@@ -1,23 +1,25 @@
+ import type { MetadataRoute } from 'next';
++import { BASE_PATH, withBasePath } from '@/lib/base-path';
+ 
+ export default function manifest(): MetadataRoute.Manifest {
+   return {
+     name: 'LibreTV - 免费在线视频搜索与观看平台',
+     short_name: 'LibreTV',
+     description: '免费在线视频搜索与观看平台',
+-    start_url: '/',
++    start_url: BASE_PATH ? `${BASE_PATH}/` : '/',
++    scope: BASE_PATH ? `${BASE_PATH}/` : '/',
+     display: 'standalone',
+     background_color: '#111111',
+     theme_color: '#0b101a',
+     icons: [
+       {
+-        src: '/icons/icon-192.png',
++        src: withBasePath('/icons/icon-192.png'),
+         sizes: '192x192',
+         type: 'image/png',
+         purpose: 'any',
+       },
+       {
+-        src: '/icons/icon-512.png',
++        src: withBasePath('/icons/icon-512.png'),
+         sizes: '512x512',
+         type: 'image/png',
+         purpose: 'any',
+diff --git a/src/components/header.tsx b/src/components/header.tsx
+index 55a5e66..44cd973 100644
+--- a/src/components/header.tsx
++++ b/src/components/header.tsx
+@@ -9,6 +9,7 @@ import { HistoryPanel } from './history-panel';
+ import { requestShowDownloadManager } from './download-manager';
+ import { Icon, type IconName } from './icon';
+ import { SearchHistoryDropdown, useSearchHistory } from './search-history';
++import { withBasePath } from '@/lib/base-path';
+ import { cn } from '@/lib/utils';
+ 
+ /** 顶部导航：Logo、搜索框（首页外）、历史、设置 */
+@@ -46,7 +47,7 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
+         <div className="max-w-6xl mx-auto px-4 h-14 flex items-center gap-2 sm:gap-3">
+           <Link href="/" aria-label="LibreTV 首页" className="flex items-center shrink-0">
+             {/* eslint-disable-next-line @next/next/no-img-element */}
+-            <img src="/icons/icon-512.png" alt="LibreTV" className="w-7 h-7 rounded-lg" />
++            <img src={withBasePath('/icons/icon-512.png')} alt="LibreTV" className="w-7 h-7 rounded-lg" />
+           </Link>
+ 
+           {showSearch && (
+diff --git a/src/lib/base-path.test.ts b/src/lib/base-path.test.ts
+new file mode 100644
+index 0000000..749487c
+--- /dev/null
++++ b/src/lib/base-path.test.ts
+@@ -0,0 +1,36 @@
++import { afterEach, describe, expect, it, vi } from 'vitest';
++
++describe('base-path', () => {
++  const originalBase = process.env.NEXT_PUBLIC_BASE_PATH;
++
++  afterEach(() => {
++    if (originalBase === undefined) delete process.env.NEXT_PUBLIC_BASE_PATH;
++    else process.env.NEXT_PUBLIC_BASE_PATH = originalBase;
++    vi.resetModules();
++  });
++
++  it('空 NEXT_PUBLIC_BASE_PATH 时原样返回路径', async () => {
++    process.env.NEXT_PUBLIC_BASE_PATH = '';
++    vi.resetModules();
++    const { BASE_PATH, withBasePath } = await import('./base-path');
++    expect(BASE_PATH).toBe('');
++    expect(withBasePath('/api/status')).toBe('/api/status');
++    expect(withBasePath('https://example.com/a')).toBe('https://example.com/a');
++  });
++
++  it('配置子路径时正确拼接并防止重复前缀或破坏绝对 URL', async () => {
++    process.env.NEXT_PUBLIC_BASE_PATH = 'app/libretv/';
++    vi.resetModules();
++    const { BASE_PATH, withBasePath } = await import('./base-path');
++    expect(BASE_PATH).toBe('/app/libretv');
++    expect(withBasePath('/api/status')).toBe('/app/libretv/api/status');
++    expect(withBasePath('icons/icon.png')).toBe('/app/libretv/icons/icon.png');
++    expect(withBasePath('/app/libretv')).toBe('/app/libretv');
++    expect(withBasePath('/app/libretv/api/status')).toBe('/app/libretv/api/status');
++    expect(withBasePath('/app/libretv?foo=1')).toBe('/app/libretv?foo=1');
++    expect(withBasePath('/app/libretv#top')).toBe('/app/libretv#top');
++    expect(withBasePath('https://cdn.example.com/a.m3u8')).toBe('https://cdn.example.com/a.m3u8');
++    expect(withBasePath('//cdn.example.com/a.m3u8')).toBe('//cdn.example.com/a.m3u8');
++    expect(withBasePath('blob:https://example.com/123')).toBe('blob:https://example.com/123');
++  });
++});
+diff --git a/src/lib/base-path.ts b/src/lib/base-path.ts
+new file mode 100644
+index 0000000..5701c0c
+--- /dev/null
++++ b/src/lib/base-path.ts
+@@ -0,0 +1,19 @@
++/** 运行时子路径前缀（如飞牛统一网关 /app/libretv，构建时通过 NEXT_PUBLIC_BASE_PATH 注入） */
++const RAW_BASE = (process.env.NEXT_PUBLIC_BASE_PATH || '').trim().replace(/\/+$/, '');
++export const BASE_PATH = RAW_BASE ? (RAW_BASE.startsWith('/') ? RAW_BASE : `/${RAW_BASE}`) : '';
++
++const SCHEME_OR_PROTOCOL_REL = /^(?:[a-z][a-z\d+\-.]*:|\/\/)/i;
++
++export function withBasePath(path: string): string {
++  if (!BASE_PATH || !path) return path;
++  if (SCHEME_OR_PROTOCOL_REL.test(path)) return path;
++  if (
++    path === BASE_PATH ||
++    path.startsWith(`${BASE_PATH}/`) ||
++    path.startsWith(`${BASE_PATH}?`) ||
++    path.startsWith(`${BASE_PATH}#`)
++  ) {
++    return path;
++  }
++  return `${BASE_PATH}${path.startsWith('/') ? '' : '/'}${path}`;
++}
+diff --git a/src/lib/client-api.ts b/src/lib/client-api.ts
+index 8237197..fde9f86 100644
+--- a/src/lib/client-api.ts
++++ b/src/lib/client-api.ts
+@@ -1,6 +1,7 @@
+ 'use client';
+ 
+ import type { SearchResponse, SearchStreamEvent, SourceSearchOutcome, VideoDetail, DoubanResponse, BangumiCalendarResponse, AuthStatusResponse, SourceConfig, SearchResultItem, LivePlaylistResponse, LiveEpgResponse, SourceListPayload, QualityProbeItem, QualityProbeResult } from './types';
++import { withBasePath } from './base-path';
+ 
+ /**
+  * 客户端 API 封装。401 时触发全局事件打开登录框，
+@@ -88,7 +89,7 @@ async function consumeNdjson<T>(res: Response, onEvent: (event: T) => void): Pro
+ async function request<T>(url: string, init?: RequestInit): Promise<T> {
+   let res: Response;
+   try {
+-    res = await fetch(url, init);
++    res = await fetch(withBasePath(url), init);
+   } catch (err) {
+     if (err instanceof DOMException && err.name === 'AbortError') throw err;
+     throw new ApiError('网络请求失败，请检查网络连接', 0);
+@@ -161,7 +162,7 @@ export const api = {
+   ): Promise<void> => {
+     let res: Response;
+     try {
+-      res = await fetch('/api/quality?stream=1', {
++      res = await fetch(withBasePath('/api/quality?stream=1'), {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({ items }),
+@@ -277,7 +278,7 @@ export const api = {
+   /** 订阅导出（.m3u）下载地址 */
+   liveExportUrl: (url: string) => {
+     const sp = new URLSearchParams({ url, format: 'm3u' });
+-    return `/api/live/playlist?${sp.toString()}`;
++    return withBasePath(`/api/live/playlist?${sp.toString()}`);
+   },
+ 
+   /** 批量测活：分片级探测频道可达性与延迟（单批最多 50 条） */
+@@ -301,7 +302,7 @@ export const api = {
+     onResult: (result: LiveProbeResult) => void,
+     signal?: AbortSignal
+   ): Promise<void> => {
+-    const res = await fetch('/api/live/probe?stream=1', {
++    const res = await fetch(withBasePath('/api/live/probe?stream=1'), {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({ urls }),
+@@ -328,7 +329,7 @@ async function searchStream(
+   onSource: (outcome: SourceSearchOutcome) => void,
+   signal?: AbortSignal
+ ): Promise<SearchResponse> {
+-  const res = await fetch('/api/search?stream=1', {
++  const res = await fetch(withBasePath('/api/search?stream=1'), {
+     method: 'POST',
+     headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ wd, sources, filterAdult }),
+diff --git a/src/lib/utils.test.ts b/src/lib/utils.test.ts
+index df73a4b..776208a 100644
+--- a/src/lib/utils.test.ts
++++ b/src/lib/utils.test.ts
+@@ -1,10 +1,11 @@
+ import { describe, expect, it } from 'vitest';
+ import { buildImageCandidates, buildImageUrl } from './utils';
++import { PROXY_BASE } from './m3u8';
+ 
+ describe('buildImageUrl', () => {
+   it('proxy 模式走查询串形式（路径形式会被 EdgeOne 等网关归一化破坏）', () => {
+     expect(buildImageUrl('https://img3.doubanio.com/a.jpg', 'proxy', '')).toBe(
+-      '/api/proxy?url=' + encodeURIComponent('https://img3.doubanio.com/a.jpg')
++      PROXY_BASE + encodeURIComponent('https://img3.doubanio.com/a.jpg')
+     );
+   });
+ 
+@@ -25,14 +26,14 @@ describe('buildImageCandidates', () => {
+       DOUBAN,
+       'https://img.doubanio.cmliussss.net/view/photo/m/poster.jpg',
+       'https://img.doubanio.cmliussss.com/view/photo/m/poster.jpg',
+-      '/api/proxy?url=' + encodeURIComponent(DOUBAN),
++      PROXY_BASE + encodeURIComponent(DOUBAN),
+     ]);
+   });
+ 
+   it('direct 模式非豆瓣图：直连 → 内置代理（无镜像候选）', () => {
+     expect(buildImageCandidates('https://bdstatic.com/x.jpg', 'direct', '')).toEqual([
+       'https://bdstatic.com/x.jpg',
+-      '/api/proxy?url=' + encodeURIComponent('https://bdstatic.com/x.jpg'),
++      PROXY_BASE + encodeURIComponent('https://bdstatic.com/x.jpg'),
+     ]);
+   });
+ 
+@@ -44,7 +45,7 @@ describe('buildImageCandidates', () => {
+ 
+   it('proxy 模式豆瓣图：内置代理 → 双镜像 → 直连（代理故障可回退）', () => {
+     expect(buildImageCandidates(DOUBAN, 'proxy', '')).toEqual([
+-      '/api/proxy?url=' + encodeURIComponent(DOUBAN),
++      PROXY_BASE + encodeURIComponent(DOUBAN),
+       'https://img.doubanio.cmliussss.net/view/photo/m/poster.jpg',
+       'https://img.doubanio.cmliussss.com/view/photo/m/poster.jpg',
+       DOUBAN,
+@@ -53,7 +54,7 @@ describe('buildImageCandidates', () => {
+ 
+   it('proxy 模式非豆瓣图：内置代理 → 直连', () => {
+     expect(buildImageCandidates('https://bdstatic.com/x.jpg', 'proxy', '')).toEqual([
+-      '/api/proxy?url=' + encodeURIComponent('https://bdstatic.com/x.jpg'),
++      PROXY_BASE + encodeURIComponent('https://bdstatic.com/x.jpg'),
+       'https://bdstatic.com/x.jpg',
+     ]);
+   });
+diff --git a/src/lib/utils.ts b/src/lib/utils.ts
+index bd60150..836d5d0 100644
+--- a/src/lib/utils.ts
++++ b/src/lib/utils.ts
+@@ -1,3 +1,5 @@
++import { withBasePath } from './base-path';
++
+ export function cn(...classes: (string | false | null | undefined)[]): string {
+   return classes.filter(Boolean).join(' ');
+ }
+@@ -41,7 +43,7 @@ export function buildImageUrl(
+   customTemplate: string
+ ): string | undefined {
+   if (!url) return undefined;
+-  if (mode === 'proxy') return `/api/proxy?url=${encodeURIComponent(url)}`;
++  if (mode === 'proxy') return withBasePath(`/api/proxy?url=${encodeURIComponent(url)}`);
+   if (mode === 'custom' && customTemplate) {
+     return customTemplate.includes('{url}')
+       ? customTemplate.replace('{url}', encodeURIComponent(url))
+@@ -76,7 +78,7 @@ export function buildImageCandidates(
+     return [...new Set([built, ...mirrors, url])];
+   }
+   if (mode !== 'direct') return [built];
+-  return [...new Set([built, ...mirrors, `/api/proxy?url=${encodeURIComponent(url)}`])];
++  return [...new Set([built, ...mirrors, withBasePath(`/api/proxy?url=${encodeURIComponent(url)}`)])];
+ }
+ 
+ export function validateSourceUrl(url: string): boolean {

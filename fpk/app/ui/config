@@ -1,0 +1,15 @@
+{
+    ".url": {
+        "libretv.Application": {
+            "title": "LibreTV",
+            "desc": "免费在线视频聚合搜索与观看平台",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "",
+            "gatewayPrefix": "/app/libretv",
+            "gatewaySocket": "app.sock",
+            "url": "/app/libretv",
+            "allUsers": true
+        }
+    }
+}

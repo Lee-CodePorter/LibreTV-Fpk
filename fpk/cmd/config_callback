@@ -1,0 +1,41 @@
+#!/bin/bash
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "${SCRIPT_DIR}/lib_config.sh"
+
+# 端口变化时先检查目标端口是否冲突，避免误停运行中的服务
+libretv_load_config
+old_port="${PORT}"
+old_data_dir="${DATA_DIR}"
+new_port="$(trim_str "${port:-}")"
+if is_valid_port "${new_port}" && [ "${new_port}" != "${old_port}" ]; then
+    if command -v ss >/dev/null 2>&1 && ss -tlnH "sport = :${new_port}" 2>/dev/null | grep -q .; then
+        msg="错误：目标端口 ${new_port} 已被其他程序占用，已保留原端口 ${old_port}"
+        [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "$msg" > "${TRIM_TEMP_LOGFILE}"
+        exit 1
+    fi
+fi
+
+# 备份旧配置，若热重启失败则自动回滚
+bak_meta=""
+bak_conf=""
+[ -f "${META_ENV}" ] && bak_meta="$(cat "${META_ENV}" 2>/dev/null || true)"
+[ -f "${old_data_dir}/config.env" ] && bak_conf="$(cat "${old_data_dir}/config.env" 2>/dev/null || true)"
+
+libretv_write_config_from_wizard config || exit 1
+
+if [ -x "${SCRIPT_DIR}/main" ] && "${SCRIPT_DIR}/main" status >/dev/null 2>&1; then
+    if ! "${SCRIPT_DIR}/main" restart; then
+        # 回滚旧配置并尝试恢复原服务
+        if [ -n "${bak_meta}" ]; then
+            printf '%s\n' "${bak_meta}" > "${META_ENV}" 2>/dev/null || true
+        fi
+        if [ -n "${bak_conf}" ]; then
+            mkdir -p "${old_data_dir}" 2>/dev/null || true
+            printf '%s\n' "${bak_conf}" > "${old_data_dir}/config.env" 2>/dev/null || true
+        fi
+        "${SCRIPT_DIR}/main" start >/dev/null 2>&1 || true
+        exit 1
+    fi
+fi
+exit 0
