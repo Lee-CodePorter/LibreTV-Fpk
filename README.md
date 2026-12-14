@@ -28,9 +28,14 @@ Next.js 的 `basePath`（统一网关 `/app/libretv`）是**构建期**注入产
 
 ---
 
-## 三、部署步骤（约 3 分钟）
+## 三、部署与迁移
 
-1. 在 GitHub 新建一个仓库，例如 `libretv-fpk`（**建议 Public**，Actions 免费无限）。
+本仓库已创建并跑通一次云端构建：[Lee-CodePorter/LibreTV-Fpk](https://github.com/Lee-CodePorter/LibreTV-Fpk)，
+首个产物为 `fpk-v2.24.3`，可直接在 Releases 里下载安装包。
+
+若需要换到自己的账号、或重建一份副本，按下面步骤操作：
+
+1. 在 GitHub 新建一个仓库（**建议 Public**，Actions 免费无限）。
 2. 把本目录内容推上去：
 
    ```bash
@@ -59,6 +64,15 @@ Next.js 的 `basePath`（统一网关 `/app/libretv`）是**构建期**注入产
 | `schedule` | 每天定时检查上游最新 Release，已构建过的版本直接跳过 |
 | `workflow_dispatch` | 手动触发；可填 `upstream_tag`（如 `v2.24.4`）指定版本，勾选 `force` 强制重建 |
 | `repository_dispatch` | 可选。上游仓库加 Webhook 指向本仓库 `/dispatches`，`event_type=upstream-release`，可做到发布即构建 |
+
+不想点网页时，用自带脚本做完同样的事（需要 `GITHUB_TOKEN` 环境变量，classic PAT 勾 `repo` 即可）：
+
+```bash
+export GITHUB_TOKEN=ghp_xxx
+python3 scripts/bootstrap-repo.py --repo <owner>/<repo> --init            # 设 Actions 写权限并列出工作流
+python3 scripts/bootstrap-repo.py --repo <owner>/<repo> --dispatch        # 触发一次构建
+python3 scripts/bootstrap-repo.py --repo <owner>/<repo> --status --wait   # 等构建结束并打印各步骤结果
+```
 
 「已构建过」的判定依据是 Release 正文里的 `patch-sha`：**补丁没变就跳过，补丁改了就自动重建同版本**。
 
@@ -95,6 +109,7 @@ scripts/
   verify-fpk.py                   # 校验 fpk 结构、JSON、脚本 LF 行尾与可执行位
   validate-workflow.py            # 自检：workflow 步骤齐全、fpk 骨架完整
   selftest.sh                     # 端到端自测：构建 → 图标 → 组装 → 打包 → 校验
+  bootstrap-repo.py               # 运维：设置 Actions 写权限 / 触发构建 / 查看运行结果
 ```
 
 ---
