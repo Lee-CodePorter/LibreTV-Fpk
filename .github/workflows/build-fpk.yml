@@ -180,7 +180,7 @@ jobs:
         if: steps.skip.outputs.build == 'true'
         run: |
           set -euo pipefail
-          bash scripts/make-standalone.sh upstream "out/libretv-standalone.tgz"
+          bash scripts/make-standalone.sh upstream "${PWD}/out/libretv-standalone.tgz"
 
       - name: 打包 fpk
         if: steps.skip.outputs.build == 'true'

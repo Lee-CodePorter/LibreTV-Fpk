@@ -15,6 +15,10 @@ if [ ! -d "${SRC_DIR}/.next/standalone" ]; then
     exit 1
 fi
 
+# 输出路径必须在 cd 之前解析成绝对路径：否则相对路径会落到源码目录里而不是调用者的工作目录
+mkdir -p "$(dirname "${OUT_TGZ}")"
+OUT_ABS="$(cd "$(dirname "${OUT_TGZ}")" && pwd)/$(basename "${OUT_TGZ}")"
+
 cd "${SRC_DIR}"
 rm -rf dist
 mkdir -p dist
@@ -26,7 +30,5 @@ if [ -d public ]; then
     cp -a public dist/public
 fi
 
-mkdir -p "$(dirname "${OUT_TGZ}")"
-OUT_ABS="$(cd "$(dirname "${OUT_TGZ}")" && pwd)/$(basename "${OUT_TGZ}")"
 tar -czf "${OUT_ABS}" -C dist .
 echo "[make-standalone] 输出 ${OUT_ABS}（$(du -h "${OUT_ABS}" | cut -f1)）"
