@@ -92,8 +92,8 @@ def main() -> int:
         if "/app/libretv" not in ui:
             fail("ui/config 未声明统一网关路径 /app/libretv")
         start = atf.extractfile("server/start.mjs").read().decode("utf-8")
-        if "SOCKET_PATH" not in start or "PORT: SOCKET_PATH" not in start:
-            fail("server/start.mjs 未以 Unix Socket 方式启动（无 TCP 端口）")
+        if "SOCKET_PATH" not in start or "startGatewayProxy" not in start:
+            fail("server/start.mjs 未以飞牛网关 Socket 方式对外提供服务")
 
     print(f"[verify-fpk] 通过：{path}（外层 {len(OUTER_REQUIRED)} 项 / cmd {len(cmd_files)} 个脚本 / 内层 {len(INNER_REQUIRED)} 项）")
     return 0

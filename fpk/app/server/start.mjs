@@ -1,21 +1,28 @@
 #!/usr/bin/env node
 /**
  * LibreTV 飞牛 fnOS 原生入口（开发者：李书涵）
- * Next.js standalone 直接监听飞牛统一网关 Unix Socket（/var/apps/<app>/target/app.sock），
- * 全程不监听任何 TCP 端口：访问只走飞牛原生网关（如 http://NAS_IP:5666/app/libretv/）。
  *
- * - server.js 以 PORT=<socket 路径> 启动，Node 会把首个字符串参数当作 Unix Socket 路径；
- * - 等待 Socket 文件出现后 chmod 0777，让 fnOS 网关进程可以连入；
- * - 退出时清理 Socket 文件，避免下次启动 EADDRINUSE。
+ * 对外只暴露飞牛统一网关 Unix Socket（/var/apps/<app>/target/app.sock），
+ * 没有可配置端口、向导里不出现端口、局域网也无法直连 —— 访问只走飞牛原生网关。
+ *
+ * 实现说明：Next.js standalone 的 server.js 不支持把 PORT 当 Unix Socket 路径绑定，
+ * 因此内部用「仅回环地址 + 随机空闲端口」承载 Next.js，再由本进程把网关 Socket
+ * 反向代理过去。随机端口只监听 127.0.0.1，外部不可达，属于内部实现细节。
  */
+
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import { createConnection } from 'node:net';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const SOCKET_PATH = process.env.SOCKET_PATH || '';
 const SERVER_ENTRY = join(__dirname, 'server.js');
+const GATEWAY_PREFIX = (process.env.GATEWAY_PREFIX || '/app/libretv').replace(/\/+$/, '');
+const SOCKET_PATH = process.env.SOCKET_PATH || '';
+const UPSTREAM_HOST = '127.0.0.1';
 
 if (!SOCKET_PATH) {
   console.error('[libretv] 缺少 SOCKET_PATH 环境变量');
@@ -26,29 +33,105 @@ if (!existsSync(SERVER_ENTRY)) {
   process.exit(1);
 }
 
-mkdirSync(dirname(SOCKET_PATH), { recursive: true });
-if (existsSync(SOCKET_PATH)) {
-  try {
-    unlinkSync(SOCKET_PATH);
-  } catch {
-    /* ignore */
-  }
+/** 在回环地址上挑一个空闲随机端口（避免与其它服务冲突） */
+function findFreePort() {
+  return new Promise((resolve) => {
+    let attempt = 0;
+    const tryOne = () => {
+      if (attempt >= 20) return resolve(null);
+      attempt += 1;
+      const port = 20000 + Math.floor(Math.random() * 40000);
+      const probe = createNetServer();
+      probe.once('error', () => tryOne());
+      probe.listen(port, UPSTREAM_HOST, () => {
+        probe.close(() => {
+          // close 回调里端口已释放，可以交给 Next.js
+          resolve(port);
+        });
+      });
+    };
+    tryOne();
+  });
 }
 
-const child = spawn(process.execPath, [SERVER_ENTRY], {
-  cwd: __dirname,
-  env: {
-    ...process.env,
-    NODE_ENV: 'production',
-    NEXT_TELEMETRY_DISABLED: '1',
-    // Next.js standalone 的 server.js 执行 app.listen(port, hostname)：
-    // port 为字符串路径时，Node 直接绑定该 Unix Socket，不开 TCP 端口
-    HOSTNAME: '0.0.0.0',
-    PORT: SOCKET_PATH,
-  },
-  stdio: 'inherit',
-});
+function waitPort(port, timeoutMs = 30000) {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    const tryOnce = () => {
+      const sock = createConnection({ host: UPSTREAM_HOST, port }, () => {
+        sock.end();
+        resolve(true);
+      });
+      sock.on('error', () => {
+        sock.destroy();
+        if (Date.now() - start > timeoutMs) reject(new Error(`等待上游端口 ${port} 超时`));
+        else setTimeout(tryOnce, 200);
+      });
+    };
+    tryOnce();
+  });
+}
 
+function startGatewayProxy(socketPath, port) {
+  if (existsSync(socketPath)) {
+    try {
+      unlinkSync(socketPath);
+    } catch {
+      /* ignore */
+    }
+  }
+  mkdirSync(dirname(socketPath), { recursive: true });
+
+  const server = createHttpServer((req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    // Next.js 构建时注入了 basePath=/app/libretv，直接透传原始路径即可
+    const headers = { ...req.headers, host: `${UPSTREAM_HOST}:${port}` };
+    delete headers['x-forwarded-host'];
+
+    const upstream = httpRequest(
+      { host: UPSTREAM_HOST, port, path: req.url || '/', method: req.method, headers },
+      (up) => {
+        res.writeHead(up.statusCode || 502, up.headers);
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        up.pipe(res);
+      }
+    );
+    upstream.setTimeout(0);
+    upstream.on('error', () => {
+      if (!res.headersSent) {
+        res.statusCode = 502;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('LibreTV 上游暂时不可用');
+      } else {
+        res.end();
+      }
+    });
+    req.on('aborted', () => upstream.destroy());
+    res.on('close', () => {
+      if (!res.writableEnded) upstream.destroy();
+    });
+    req.pipe(upstream);
+  });
+
+  server.requestTimeout = 0;
+  server.headersTimeout = 60000;
+  server.keepAliveTimeout = 65000;
+
+  server.listen(socketPath, () => {
+    try {
+      chmodSync(socketPath, 0o777);
+    } catch {
+      /* ignore */
+    }
+    console.log(`[libretv] 网关 Socket 就绪：${socketPath} → ${UPSTREAM_HOST}:${port}（无对外端口）`);
+  });
+  return server;
+}
+
+let child = null;
+let proxyServer = null;
 let shuttingDown = false;
 let childExited = false;
 
@@ -65,7 +148,16 @@ function cleanupSocket() {
 function shutdown(exitCode) {
   if (shuttingDown) return;
   shuttingDown = true;
-  if (childExited) {
+  if (proxyServer) {
+    try {
+      proxyServer.close();
+      if (typeof proxyServer.closeAllConnections === 'function') proxyServer.closeAllConnections();
+    } catch {
+      /* ignore */
+    }
+    proxyServer = null;
+  }
+  if (!child || childExited) {
     cleanupSocket();
     process.exit(exitCode);
     return;
@@ -94,34 +186,42 @@ function shutdown(exitCode) {
   });
 }
 
-child.on('exit', (code, signal) => {
-  childExited = true;
-  if (!shuttingDown) {
-    console.error(`[libretv] server.js exited code=${code} signal=${signal}`);
-    cleanupSocket();
-    process.exit(code || 1);
+async function main() {
+  const port = await findFreePort();
+  if (!port) {
+    console.error('[libretv] 找不到空闲的回环端口');
+    process.exit(1);
   }
-});
 
-const startedAt = Date.now();
-function waitSocket() {
-  if (existsSync(SOCKET_PATH)) {
-    try {
-      chmodSync(SOCKET_PATH, 0o777);
-    } catch {
-      /* ignore */
+  child = spawn(process.execPath, [SERVER_ENTRY], {
+    cwd: __dirname,
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      NEXT_TELEMETRY_DISABLED: '1',
+      HOSTNAME: UPSTREAM_HOST,
+      PORT: String(port),
+    },
+    stdio: 'inherit',
+  });
+
+  child.on('exit', (code, signal) => {
+    childExited = true;
+    if (!shuttingDown) {
+      console.error(`[libretv] server.js exited code=${code} signal=${signal}`);
+      cleanupSocket();
+      process.exit(code || 1);
     }
-    console.log(`[libretv] 网关 Socket 就绪：${SOCKET_PATH}（无 TCP 端口）`);
-    return;
-  }
-  if (Date.now() - startedAt > 30000) {
-    console.error('[libretv] 等待网关 Socket 超时（30s）');
-    shutdown(1);
-    return;
-  }
-  setTimeout(waitSocket, 200);
+  });
+
+  await waitPort(port);
+  proxyServer = startGatewayProxy(SOCKET_PATH, port);
 }
-waitSocket();
+
+main().catch((err) => {
+  console.error(err);
+  shutdown(1);
+});
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => shutdown(0));
