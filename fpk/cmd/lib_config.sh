@@ -15,13 +15,6 @@ trim_str() {
     printf '%s' "$1" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
-is_valid_port() {
-    case "$1" in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    [ "$1" -ge 1000 ] && [ "$1" -le 65535 ]
-}
-
 gen_hex_secret() {
     if command -v openssl >/dev/null 2>&1; then
         openssl rand -hex 32 2>/dev/null && return 0
@@ -64,7 +57,6 @@ normalize_subscriptions() {
 
 libretv_load_config() {
     DATA_DIR="${TRIM_PKGVAR}/data"
-    PORT="${TRIM_SERVICE_PORT:-8080}"
     PASSWORD=""
     PROXY_SECRET=""
     DEFAULT_RECOMMEND_SOURCE="douban"
@@ -91,7 +83,6 @@ libretv_write_config_from_wizard() {
     libretv_load_config
 
     local old_data_dir="${DATA_DIR}"
-    local old_port="${PORT}"
     local old_password="${PASSWORD}"
     local old_secret="${PROXY_SECRET}"
     local old_rec="${DEFAULT_RECOMMEND_SOURCE}"
@@ -131,15 +122,7 @@ libretv_write_config_from_wizard() {
         [ -n "${old_secret}" ] || old_secret="${PROXY_SECRET:-$saved_sec}"
     fi
 
-    # 2. 端口
-    local new_port="${old_port:-8080}"
-    local w_port
-    w_port="$(trim_str "${port:-}")"
-    if is_valid_port "${w_port}"; then
-        new_port="${w_port}"
-    fi
-
-    # 3. 密码（升级/配置留空则保留原密码）
+    # 2. 密码（升级/配置留空则保留原密码）
     local new_password="${old_password}"
     if [ -n "${password:-}" ]; then
         new_password="${password}"
@@ -177,7 +160,6 @@ libretv_write_config_from_wizard() {
     # 写入持久化 config.env
     {
         printf '# LibreTV 飞牛应用配置（可按需追加自定义环境变量）\n'
-        printf 'PORT=%s\n' "$(sh_quote "${new_port}")"
         printf 'PASSWORD=%s\n' "$(sh_quote "${new_password}")"
         printf 'PROXY_SECRET=%s\n' "$(sh_quote "${new_secret}")"
         printf 'DEFAULT_RECOMMEND_SOURCE=%s\n' "$(sh_quote "${new_rec}")"
@@ -187,7 +169,6 @@ libretv_write_config_from_wizard() {
     chmod 600 "${new_data_dir}/config.env" 2>/dev/null || true
 
     DATA_DIR="${new_data_dir}"
-    PORT="${new_port}"
     PASSWORD="${new_password}"
     PROXY_SECRET="${new_secret}"
     DEFAULT_RECOMMEND_SOURCE="${new_rec}"
