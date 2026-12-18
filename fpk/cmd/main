@@ -3,9 +3,9 @@
 # 用法: main {start|stop|restart|status}
 # 返回码: 0=成功/运行中  3=未运行  1=失败
 #
-# 访问方式：仅飞牛统一网关（/app/libretv），不监听任何 TCP 端口。
-# 服务由 start.mjs 以 PORT=<Unix Socket 路径> 启动 Next.js standalone，
-# 网关 Socket 固定为 /var/apps/<app>/target/app.sock。
+# 访问方式：仅通过飞牛统一网关（/app/libretv）访问，不对外监听任何端口。
+# start.mjs 在 127.0.0.1 随机空闲回环端口拉起 Next.js standalone，并通过
+# 网关 Unix Socket（/var/apps/<app>/target/app.sock）反向代理给飞牛统一网关。
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
@@ -128,7 +128,7 @@ start() {
 
     rm -f "${SOCKET_PATH}" 2>/dev/null || true
 
-    # start.mjs 会把 PORT 指向网关 Socket，Next.js 直接绑定 Unix Socket（无 TCP 端口）
+    # 仅向飞牛统一网关暴露 Unix Socket，不对外监听 TCP 端口
     export NODE_ENV="production"
     export NEXT_TELEMETRY_DISABLED="1"
     export GATEWAY_PREFIX="${GATEWAY_PREFIX}"

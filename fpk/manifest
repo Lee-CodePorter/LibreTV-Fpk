@@ -1,7 +1,7 @@
 appname                    = libretv
 version                    = 2.24.3
 display_name               = LibreTV
-desc                       = LibreTV 免费在线视频聚合搜索与观看平台（Next.js 原生版，无需 Docker）。支持多采集站并行聚合搜索、HLS/HTTP-FLV 播放与广告过滤、IPTV 直播与 EPG 节目单、换源测速、豆瓣/Bangumi/热榜推荐与亮暗双主题。自动注册飞牛统一网关路径 /app/libretv，支持通过飞牛端口直接访问（如 http://NAS_IP:5666/app/libretv/）或 Nginx 反代，安装时可自定义端口与数据/缓存存放路径。
+desc                       = LibreTV 免费在线视频聚合搜索与观看平台（Next.js 原生版，无需 Docker）。支持多采集站并行聚合搜索、HLS/HTTP-FLV 播放与广告过滤、IPTV 直播与 EPG 节目单、换源测速、豆瓣/Bangumi/热榜推荐与亮暗双主题。仅通过飞牛统一网关 /app/libretv 访问（如 http://NAS_IP:5666/app/libretv），不对外监听独立端口，安装时可点选自定义数据与缓存存放路径。
 platform                   = all
 source                     = thirdparty
 maintainer                 = 李书涵
@@ -13,4 +13,4 @@ desktop_uidir              = ui
 desktop_applaunchname      = libretv.Application
 checkport                  = false
 disable_authorization_path = false
-changelog                  = v2.24.3：基于 LibreSpark/LibreTV v2.24.3 源码构建飞牛 fnOS 原生 Node.js 应用（支持 x86_64 与 ARM64）；内置 /app/libretv 子路径适配与飞牛统一网关 Unix Socket 代理，支持安装/应用设置自定义访问密码、端口、数据与缓存路径、推荐源、内网 IPTV 放行及预置订阅。
+changelog                  = v2.24.3：基于 LibreSpark/LibreTV v2.24.3 源码构建飞牛 fnOS 原生 Node.js 应用（支持 x86_64 与 ARM64）；移除对外独立端口监听，仅通过飞牛统一网关 /app/libretv（Unix Socket）访问，支持安装/应用设置自定义访问密码、数据与缓存目录、推荐源、内网 IPTV 放行及预置订阅。

@@ -3,11 +3,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/lib_config.sh"
 
-# 备份旧配置，若热重启失败则自动回滚
+# 先加载旧配置并备份，若热重启失败则自动回滚
+libretv_load_config
+old_data_dir="${DATA_DIR}"
 bak_meta=""
 bak_conf=""
 [ -f "${META_ENV}" ] && bak_meta="$(cat "${META_ENV}" 2>/dev/null || true)"
-[ -f "${old_data_dir:-${DATA_DIR}/config.env}" ] && bak_conf="$(cat "${DATA_DIR}/config.env" 2>/dev/null || true)"
+[ -f "${old_data_dir}/config.env" ] && bak_conf="$(cat "${old_data_dir}/config.env" 2>/dev/null || true)"
 
 libretv_write_config_from_wizard config || exit 1
 
@@ -18,8 +20,8 @@ if [ -x "${SCRIPT_DIR}/main" ] && "${SCRIPT_DIR}/main" status >/dev/null 2>&1; t
             printf '%s\n' "${bak_meta}" > "${META_ENV}" 2>/dev/null || true
         fi
         if [ -n "${bak_conf}" ]; then
-            mkdir -p "${DATA_DIR}" 2>/dev/null || true
-            printf '%s\n' "${bak_conf}" > "${DATA_DIR}/config.env" 2>/dev/null || true
+            mkdir -p "${old_data_dir}" 2>/dev/null || true
+            printf '%s\n' "${bak_conf}" > "${old_data_dir}/config.env" 2>/dev/null || true
         fi
         "${SCRIPT_DIR}/main" start >/dev/null 2>&1 || true
         exit 1

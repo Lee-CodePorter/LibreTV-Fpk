@@ -33,25 +33,35 @@ if (!existsSync(SERVER_ENTRY)) {
   process.exit(1);
 }
 
-/** 在回环地址上挑一个空闲随机端口（避免与其它服务冲突） */
+/** 由内核在 127.0.0.1 上分配一个立即可用的临时空闲端口（不对外暴露） */
 function findFreePort() {
-  return new Promise((resolve) => {
-    let attempt = 0;
-    const tryOne = () => {
-      if (attempt >= 20) return resolve(null);
-      attempt += 1;
-      const port = 20000 + Math.floor(Math.random() * 40000);
-      const probe = createNetServer();
-      probe.once('error', () => tryOne());
-      probe.listen(port, UPSTREAM_HOST, () => {
-        probe.close(() => {
-          // close 回调里端口已释放，可以交给 Next.js
-          resolve(port);
-        });
-      });
-    };
-    tryOne();
+  return new Promise((resolve, reject) => {
+    const probe = createNetServer();
+    probe.once('error', reject);
+    probe.listen(0, UPSTREAM_HOST, () => {
+      const addr = probe.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      probe.close(() => resolve(port || null));
+    });
   });
+}
+
+function normalizeGatewayPath(rawUrl) {
+  const url = rawUrl || '/';
+  if (url === '/' || url === '') {
+    return GATEWAY_PREFIX;
+  }
+  if (url.startsWith('/?')) {
+    return `${GATEWAY_PREFIX}${url.slice(1)}`;
+  }
+  if (
+    url === GATEWAY_PREFIX ||
+    url.startsWith(`${GATEWAY_PREFIX}/`) ||
+    url.startsWith(`${GATEWAY_PREFIX}?`)
+  ) {
+    return url;
+  }
+  return `${GATEWAY_PREFIX}${url.startsWith('/') ? '' : '/'}${url}`;
 }
 
 function waitPort(port, timeoutMs = 30000) {
@@ -86,12 +96,16 @@ function startGatewayProxy(socketPath, port) {
     req.setTimeout(0);
     res.setTimeout(0);
 
-    // Next.js 构建时注入了 basePath=/app/libretv，直接透传原始路径即可
-    const headers = { ...req.headers, host: `${UPSTREAM_HOST}:${port}` };
-    delete headers['x-forwarded-host'];
+    // 兼容飞牛网关保留或剥离 /app/libretv 两种转发形态，统一补齐给 Next.js（basePath=/app/libretv）
+    const targetPath = normalizeGatewayPath(req.url);
+    const headers = { ...req.headers };
+    if (req.headers.host && !headers['x-forwarded-host']) {
+      headers['x-forwarded-host'] = req.headers.host;
+    }
+    headers.host = `${UPSTREAM_HOST}:${port}`;
 
     const upstream = httpRequest(
-      { host: UPSTREAM_HOST, port, path: req.url || '/', method: req.method, headers },
+      { host: UPSTREAM_HOST, port, path: targetPath, method: req.method, headers },
       (up) => {
         res.writeHead(up.statusCode || 502, up.headers);
         if (typeof res.flushHeaders === 'function') res.flushHeaders();

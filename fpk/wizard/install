@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "安装后通过飞牛统一网关 <strong>/app/libretv</strong> 访问（如 <strong>http://飞牛IP:5666/app/libretv/</strong>），点击桌面图标即可打开；本应用不监听任何 TCP 端口。"
+        "helpText": "安装后仅通过飞牛统一网关 <strong>/app/libretv</strong> 访问（如 <strong>http://飞牛IP:5666/app/libretv</strong>），点击桌面图标即可打开，不对外开放独立端口。"
       },
       {
         "type": "password",
@@ -19,7 +19,7 @@
         ]
       },
       {
-        "type": "text",
+        "type": "file",
         "field": "data_dir",
         "label": "数据与缓存存放路径（选填，点击选择目录）",
         "directory": true,

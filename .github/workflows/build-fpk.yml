@@ -61,7 +61,7 @@ jobs:
             echo "::error::无法解析上游 tag"; exit 1
           fi
           VER="${TAG#v}"
-          PATCH_SHA=$(cat patches/*.patch | sha256sum | cut -d' ' -f1)
+          PATCH_SHA=$(find patches fpk -type f ! -name '*.PNG' ! -name '*.png' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)
           echo "tag=$TAG"     >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
@@ -223,7 +223,7 @@ jobs:
 
           - 上游仓库：[${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG})
           - 安装方式：飞牛 **应用中心 → 手动安装** 选择下方的 \`.fpk\`
-          - 访问路径：统一网关 \`/app/libretv\`（如 \`http://<NAS_IP>:5666/app/libretv\`），也支持自定义端口直连 / Nginx 反代
+          - 访问路径：仅通过飞牛统一网关 \`/app/libretv\` 访问（如 \`http://<NAS_IP>:5666/app/libretv\`），不对外开放独立端口
           - 数据目录：安装向导可选，支持中文与空格的绝对路径
           - 构建时间：$(date -u '+%Y-%m-%d %H:%M UTC')
 
