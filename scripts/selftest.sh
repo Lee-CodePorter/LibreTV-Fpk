@@ -30,7 +30,7 @@ echo "==> 类型检查"
 ( cd "${SRC_DIR}" && npm run typecheck )
 
 echo "==> 单元测试"
-( cd "${SRC_DIR}" && npm test )
+( cd "${SRC_DIR}" && npm test -- --testTimeout=15000 )
 
 echo "==> 生产构建"
 ( cd "${SRC_DIR}" && npm run build )

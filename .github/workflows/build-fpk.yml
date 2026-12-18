@@ -155,7 +155,8 @@ jobs:
       - name: 单元测试
         if: steps.skip.outputs.build == 'true'
         working-directory: upstream
-        run: npm test
+        # live/probe 用例会真实访问外网，runner 网络抖动时可能超过默认 5s 超时
+        run: npm test -- --testTimeout=15000
 
       - name: Next.js 生产构建
         if: steps.skip.outputs.build == 'true'

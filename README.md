@@ -147,7 +147,7 @@ git diff > ../patches/0001-fnos-gateway-basepath.patch   # 按上面两个补丁
 git clone --depth 1 --branch v2.24.3 https://github.com/LibreSpark/LibreTV.git upstream
 cd upstream
 for p in ../patches/*.patch; do git apply "$p"; done
-npm ci && npm run typecheck && npm test
+npm ci && npm run typecheck && npm test -- --testTimeout=15000
 DOCKER_BUILD=1 NEXT_PUBLIC_BASE_PATH=/app/libretv npm run build
 cd ..
 
