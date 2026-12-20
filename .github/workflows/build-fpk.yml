@@ -119,11 +119,20 @@ jobs:
           set -euo pipefail
           cd upstream
           git config --local core.autocrlf false
+          # 统一工作区行尾为 LF：上游 tag 的 blob 在 runner 上检出时可能是 CRLF，
+          # 而补丁是 LF；不归一化会让 git apply 的上下文全部失配（v2.24.4 曾因此整批失败）。
+          git ls-files -- '*.ts' '*.tsx' 'Dockerfile' '*.mjs' '*.yml' '*.json' '*.md' \
+            | xargs -r sed -i 's/\r$//'
           # 0001：子路径 / 统一网关 / Cookie 作用域等部署适配（基础层）
           # 0002：与网关无关的上游 Bug 修复（依赖 0001 新增的 base-path.ts）
           for p in ../patches/0001-*.patch ../patches/0002-*.patch; do
             echo "==> 应用 $(basename "$p")"
             if ! git apply --verbose "$p"; then
+              # 兜底：GNU patch 对行尾/空白更宽容
+              if patch -p1 --fuzz=3 --no-backup-if-mismatch < "$p"; then
+                echo "已由 patch -p1 兜底应用 $(basename "$p")"
+                continue
+              fi
               echo "::error::补丁 $(basename "$p") 与上游冲突"
               mkdir -p ../conflicts
               git apply --reject "$p" 2>&1 | tail -n 40 || true

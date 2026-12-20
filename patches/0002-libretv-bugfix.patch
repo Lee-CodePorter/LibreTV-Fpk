@@ -1,1324 +1,1625 @@
 diff --git a/src/app/api/detail/route.ts b/src/app/api/detail/route.ts
-index c989f70..d876cff 100644
+index 2032165..de7d223 100644
 --- a/src/app/api/detail/route.ts
 +++ b/src/app/api/detail/route.ts
-@@ -1,7 +1,7 @@
- import { NextResponse } from 'next/server';
- import { guardRequest } from '@/lib/api-guard';
- import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from '@/lib/cms-parser';
+@@ -1,106 +1,106 @@
+-import { NextResponse } from 'next/server';
+-import { guardRequest } from '@/lib/api-guard';
+-import { cmsRequestHeaders, parseCmsJson, parseDetail, parseDetailPageHtml } from '@/lib/cms-parser';
 -import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
-+import { fetchUpstream, getCache, readTextWithLimit, setCache } from '@/lib/fetch-utils';
- import { checkUpstreamAllowed } from '@/lib/ssrf';
- import type { SourceConfig, VideoDetail } from '@/lib/types';
- 
-@@ -87,7 +87,7 @@ export async function GET(req: Request) {
-         headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
-       });
-       if (detailRes.ok) {
+-import { checkUpstreamAllowed } from '@/lib/ssrf';
+-import type { SourceConfig, VideoDetail } from '@/lib/types';
+-
+-export const runtime = 'nodejs';
+-
+-/** 详情结果短缓存：换源测速/多人观看同一影片时避免重复打上游 */
+-const DETAIL_CACHE_TTL = 60 * 1000;
+-
+-function parseSource(raw: string | null): SourceConfig | null {
+-  if (!raw) return null;
+-  try {
+-    const obj = JSON.parse(raw) as SourceConfig;
+-    if (!obj || !/^https?:\/\//.test(obj.url || '')) return null;
+-    return obj;
+-  } catch {
+-    return null;
+-  }
+-}
+-
+-/**
+- * 视频详情：优先走列表接口 ?ac=videolist&ids=，
+- * 拿不到播放地址时（部分源需要爬详情页）降级到 detail 页 HTML 提取。
+- */
+-export async function GET(req: Request) {
+-  const guarded = guardRequest(req);
+-  if (guarded) return guarded;
+-
+-  const url = new URL(req.url);
+-  const id = (url.searchParams.get('id') || '').trim();
+-  const source = parseSource(url.searchParams.get('source'));
+-  const baseUrl = (url.searchParams.get('baseUrl') || '').trim(); // 可选：详情页根地址
+-
+-  if (!id || !/^[\w-]+$/.test(id)) {
+-    return NextResponse.json({ error: '无效的视频ID' }, { status: 400 });
+-  }
+-  if (!source) {
+-    return NextResponse.json({ error: '无效的点播源配置' }, { status: 400 });
+-  }
+-
+-  try {
+-    // 详情页根地址：显式 detail 优先，其次 baseUrl 参数，最后用接口地址的 origin 推导
+-    // （Apple CMS 的详情页通常与接口同域）。脏 URL 会让 new URL 抛错，由外层 catch 兜底
+-    const detailRoot = (source.detail || baseUrl || new URL(source.url).origin).replace(/\/+$/, '');
+-    const cacheKey = `detail:${source.url}|${detailRoot}|${id}`;
+-    const cached = getCache<VideoDetail>(cacheKey);
+-    if (cached) {
+-      return NextResponse.json(cached);
+-    }
+-
+-    // 用户可控地址发起服务端请求，先过 SSRF 校验（协议白名单 + 内网/保留地址）
+-    const listVerdict = await checkUpstreamAllowed(source.url);
+-    if (!listVerdict.ok) {
+-      return NextResponse.json({ error: listVerdict.reason }, { status: 400 });
+-    }
+-
+-    let resolved: VideoDetail | null = null;
+-
+-    // 1) 标准列表接口
+-    const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
+-    const res = await fetchUpstream(api, { timeoutMs: 10000, headers: cmsRequestHeaders() });
+-    if (res.ok) {
+-      const data = parseCmsJson(await res.text());
+-      try {
+-        const detail = parseDetail(data, source);
+-        if (detail.episodes.length > 0) {
+-          resolved = detail;
+-        }
+-        // 有详情但无播放地址 → 继续尝试详情页
+-      } catch {
+-        // 列表接口无内容 → 继续尝试详情页
+-      }
+-    }
+-
+-    // 2) 详情页 HTML 提取
+-    if (!resolved && /^https?:\/\//.test(detailRoot)) {
+-      const detailVerdict = await checkUpstreamAllowed(detailRoot);
+-      if (!detailVerdict.ok) {
+-        return NextResponse.json({ error: detailVerdict.reason }, { status: 400 });
+-      }
+-      const detailUrl = `${detailRoot}/index.php/vod/detail/id/${id}.html`;
+-      const detailRes = await fetchUpstream(detailUrl, {
+-        timeoutMs: 10000,
+-        headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
+-      });
+-      if (detailRes.ok) {
 -        const html = await detailRes.text();
+-        resolved = parseDetailPageHtml(html, source);
+-      }
+-    }
+-
+-    if (!resolved || resolved.episodes.length === 0) {
+-      return NextResponse.json({ error: '未找到播放资源' }, { status: 404 });
+-    }
+-    setCache(cacheKey, resolved, DETAIL_CACHE_TTL);
+-    return NextResponse.json(resolved);
+-  } catch (err) {
+-    return NextResponse.json(
+-      { error: err instanceof Error ? err.message : '获取详情失败' },
+-      { status: 502 }
+-    );
+-  }
+-}
++import { NextResponse } from 'next/server';
++import { guardRequest } from '@/lib/api-guard';
++import { cmsRequestHeaders, parseCmsJson, parseDetail, parseDetailPageHtml } from '@/lib/cms-parser';
++import { fetchUpstream, getCache, readTextWithLimit, setCache } from '@/lib/fetch-utils';
++import { checkUpstreamAllowed } from '@/lib/ssrf';
++import type { SourceConfig, VideoDetail } from '@/lib/types';
++
++export const runtime = 'nodejs';
++
++/** 详情结果短缓存：换源测速/多人观看同一影片时避免重复打上游 */
++const DETAIL_CACHE_TTL = 60 * 1000;
++
++function parseSource(raw: string | null): SourceConfig | null {
++  if (!raw) return null;
++  try {
++    const obj = JSON.parse(raw) as SourceConfig;
++    if (!obj || !/^https?:\/\//.test(obj.url || '')) return null;
++    return obj;
++  } catch {
++    return null;
++  }
++}
++
++/**
++ * 视频详情：优先走列表接口 ?ac=videolist&ids=，
++ * 拿不到播放地址时（部分源需要爬详情页）降级到 detail 页 HTML 提取。
++ */
++export async function GET(req: Request) {
++  const guarded = guardRequest(req);
++  if (guarded) return guarded;
++
++  const url = new URL(req.url);
++  const id = (url.searchParams.get('id') || '').trim();
++  const source = parseSource(url.searchParams.get('source'));
++  const baseUrl = (url.searchParams.get('baseUrl') || '').trim(); // 可选：详情页根地址
++
++  if (!id || !/^[\w-]+$/.test(id)) {
++    return NextResponse.json({ error: '无效的视频ID' }, { status: 400 });
++  }
++  if (!source) {
++    return NextResponse.json({ error: '无效的点播源配置' }, { status: 400 });
++  }
++
++  try {
++    // 详情页根地址：显式 detail 优先，其次 baseUrl 参数，最后用接口地址的 origin 推导
++    // （Apple CMS 的详情页通常与接口同域）。脏 URL 会让 new URL 抛错，由外层 catch 兜底
++    const detailRoot = (source.detail || baseUrl || new URL(source.url).origin).replace(/\/+$/, '');
++    const cacheKey = `detail:${source.url}|${detailRoot}|${id}`;
++    const cached = getCache<VideoDetail>(cacheKey);
++    if (cached) {
++      return NextResponse.json(cached);
++    }
++
++    // 用户可控地址发起服务端请求，先过 SSRF 校验（协议白名单 + 内网/保留地址）
++    const listVerdict = await checkUpstreamAllowed(source.url);
++    if (!listVerdict.ok) {
++      return NextResponse.json({ error: listVerdict.reason }, { status: 400 });
++    }
++
++    let resolved: VideoDetail | null = null;
++
++    // 1) 标准列表接口
++    const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
++    const res = await fetchUpstream(api, { timeoutMs: 10000, headers: cmsRequestHeaders() });
++    if (res.ok) {
++      const data = parseCmsJson(await res.text());
++      try {
++        const detail = parseDetail(data, source);
++        if (detail.episodes.length > 0) {
++          resolved = detail;
++        }
++        // 有详情但无播放地址 → 继续尝试详情页
++      } catch {
++        // 列表接口无内容 → 继续尝试详情页
++      }
++    }
++
++    // 2) 详情页 HTML 提取
++    if (!resolved && /^https?:\/\//.test(detailRoot)) {
++      const detailVerdict = await checkUpstreamAllowed(detailRoot);
++      if (!detailVerdict.ok) {
++        return NextResponse.json({ error: detailVerdict.reason }, { status: 400 });
++      }
++      const detailUrl = `${detailRoot}/index.php/vod/detail/id/${id}.html`;
++      const detailRes = await fetchUpstream(detailUrl, {
++        timeoutMs: 10000,
++        headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
++      });
++      if (detailRes.ok) {
 +        const html = await readTextWithLimit(detailRes, 5 * 1024 * 1024);
-         resolved = parseDetailPageHtml(html, source);
-       }
-     }
-diff --git a/src/app/api/live/probe/route.ts b/src/app/api/live/probe/route.ts
-index 53d6a6c..fc27d5d 100644
---- a/src/app/api/live/probe/route.ts
-+++ b/src/app/api/live/probe/route.ts
-@@ -1,6 +1,6 @@
- import { NextResponse } from 'next/server';
- import { guardRequest, jsonError } from '@/lib/api-guard';
--import { fetchUpstreamWithMeta } from '@/lib/fetch-utils';
-+import { fetchUpstreamWithMeta, readTextWithLimit } from '@/lib/fetch-utils';
- import { withHostLimit } from '@/lib/host-gate';
- 
- export const runtime = 'nodejs';
-@@ -133,7 +133,8 @@ async function fetchHeadersOnly(
-   url: string,
-   timeoutMs: number,
-   referer?: string,
--  range = false
-+  range = false,
-+  signal?: AbortSignal
- ): Promise<FetchHeadResult> {
-   const headers: Record<string, string> = {
-     'User-Agent': UA,
-@@ -148,17 +149,19 @@ async function fetchHeadersOnly(
-     timeoutMs,
-     retries: 0,
-     headers,
-+    signal,
-     allowPrivate: true,
-   });
-   const contentType = res.headers.get('content-type') || '';
-   const isM3u8 =
-     contentType.includes('mpegurl') || contentType.includes('x-mpegurl') ||
--    url.toLowerCase().split('?')[0].endsWith('.m3u8');
-+    url.toLowerCase().split('?')[0].endsWith('.m3u8') ||
-+    finalUrl.toLowerCase().split('?')[0].endsWith('.m3u8');
- 
-   let text: string | undefined;
-   if (isM3u8) {
--    // m3u8 是小文本，读取以供解析；分片则不读取
--    text = await res.text();
-+    // m3u8 是小文本，限制最大 2MB 读取以供解析；分片则不读取
-+    text = await readTextWithLimit(res, 2 * 1024 * 1024);
-   } else if (res.body) {
-     try { await res.body.cancel(); } catch { /* 忽略 */ }
-   }
-@@ -261,7 +264,7 @@ async function measureThroughput(segmentUrl: string, referer?: string): Promise<
- }
- 
- /** 两级探测：manifest →（master 时穿透 variant）→ 分片 */
--async function probeOne(url: string): Promise<ProbeOutcome> {
-+async function probeOne(url: string, signal?: AbortSignal): Promise<ProbeOutcome> {
-   const start = performance.now();
-   const deadline = start + URL_BUDGET_MS;
-   const remaining = () => deadline - performance.now();
-@@ -271,7 +274,7 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
- 
-   try {
-     // 第一级：入口地址
--    const entry = await fetchHeadersOnly(url, timeout(), referer);
-+    const entry = await fetchHeadersOnly(url, timeout(), referer, false, signal);
-     if (!entry.ok) {
-       return { url, ok: false, status: entry.status, ms: elapsed(start), error: `入口响应 ${entry.status}` };
-     }
-@@ -323,7 +326,7 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
-       return { url, ok: false, ms: elapsed(start), error: 'playlist 中没有可用的流地址' };
-     }
-     if (variant !== null) {
--      const variantRes = await fetchHeadersOnly(variant, timeout(), referer);
-+      const variantRes = await fetchHeadersOnly(variant, timeout(), referer, false, signal);
-       const variantText = (variantRes.text || '').replace(/^\uFEFF/, '').trimStart();
-       if (!variantRes.ok || !HEADER_OK.test(variantText)) {
-         return {
-@@ -350,7 +353,8 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
-       segmentUrl,
-       Math.min(timeout(), SEGMENT_TIMEOUT_MS),
-       referer,
--      true
-+      true,
-+      signal
-     );
-     // ms 只统计分片往返：三级累计耗时当作「延迟」对用户没有参考意义
-     const segmentMs = elapsed(segmentStart);
-@@ -380,7 +384,8 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
-       kbps,
-     };
-   } catch (err) {
--    const timedOut = performance.now() >= deadline;
-+    const isTimeoutErr = err instanceof Error && err.name === 'TimeoutError';
-+    const timedOut = isTimeoutErr || performance.now() >= deadline;
-     return {
-       url,
-       ok: false,
-@@ -438,7 +443,7 @@ function ndjsonResponse(urls: string[], reqSignal: AbortSignal): Response {
-         while (cursor < pending.length) {
-           if (closed || reqSignal.aborted) return;
-           const url = pending[cursor++];
--          const outcome = await withHostLimit(url, () => probeOne(url));
-+          const outcome = await withHostLimit(url, () => probeOne(url, reqSignal));
-           if (closed || reqSignal.aborted) return;
-           cacheSet(url, outcome);
-           send(outcome);
++        resolved = parseDetailPageHtml(html, source);
++      }
++    }
++
++    if (!resolved || resolved.episodes.length === 0) {
++      return NextResponse.json({ error: '未找到播放资源' }, { status: 404 });
++    }
++    setCache(cacheKey, resolved, DETAIL_CACHE_TTL);
++    return NextResponse.json(resolved);
++  } catch (err) {
++    return NextResponse.json(
++      { error: err instanceof Error ? err.message : '获取详情失败' },
++      { status: 502 }
++    );
++  }
++}
 diff --git a/src/app/api/search/route.ts b/src/app/api/search/route.ts
-index 1a050ed..e2ee0bd 100644
+index 1b6f9c7..c658fb5 100644
 --- a/src/app/api/search/route.ts
 +++ b/src/app/api/search/route.ts
-@@ -16,10 +16,13 @@ interface SearchBody {
- /** 搜索结果短缓存：同一关键词 + 同一组源在 TTL 内直接返回（播放页返回搜索页等场景） */
- const SEARCH_CACHE_TTL = 60 * 1000;
- 
+@@ -1,275 +1,284 @@
+-import { NextResponse } from 'next/server';
+-import { guardRequest } from '@/lib/api-guard';
+-import { cmsRequestHeaders, filterAdultResults, filterRelevantResults, normalizeTitle, parseCmsJson, parseSearchList } from '@/lib/cms-parser';
+-import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
+-import { checkUpstreamAllowed } from '@/lib/ssrf';
+-import type { SearchResponse, SearchStreamEvent, SourceConfig, SourceSearchOutcome } from '@/lib/types';
+-
+-export const runtime = 'nodejs';
+-
+-interface SearchBody {
+-  wd: string;
+-  sources: SourceConfig[];
+-  filterAdult?: boolean;
+-}
+-
+-/** 搜索结果短缓存：同一关键词 + 同一组源在 TTL 内直接返回（播放页返回搜索页等场景） */
+-const SEARCH_CACHE_TTL = 60 * 1000;
+-
 -/** 缓存键：wd + 成人过滤 + 排序后的源地址集合（直接用完整字符串，避免哈希碰撞串缓存） */
-+/** 缓存键：wd + 成人过滤 + 排序后的 key/url 集合（避免改名/重建源串缓存） */
- function searchCacheKey(wd: string, sources: SourceConfig[], filterAdult: boolean): string {
+-function searchCacheKey(wd: string, sources: SourceConfig[], filterAdult: boolean): string {
 -  const urls = sources.map((s) => s.url.replace(/\/+$/, '')).sort().join('|');
 -  return `search:${wd}\n${filterAdult ? 1 : 0}\n${urls}`;
+-}
+-
+-/**
+- * 每个源最多抓取的页数。
+- * 第一页响应会带回 pagecount（源站真实总页数），实际抓取页数 = min(pagecount, 该值)。
+- * 默认 5；页与页之间并行请求，单页失败只丢弃该页。
+- */
+-const SEARCH_MAX_PAGES = (() => {
+-  const n = parseInt(process.env.SEARCH_MAX_PAGES || '5', 10);
+-  if (!Number.isFinite(n)) return 5;
+-  return Math.min(50, Math.max(1, n));
+-})();
+-
+-/**
+- * 单源总死线（毫秒）：该源所有分页请求必须在时限内完成，到点中断在途请求并标记超时。
+- * 没有它时慢源最坏要等「首页 8s + 后续页并行 8s」，拖垮整体响应。
+- * 环境变量 SEARCH_SOURCE_TIMEOUT_MS 可配，默认 10s。
+- */
+-const SEARCH_SOURCE_TIMEOUT_MS = (() => {
+-  const n = parseInt(process.env.SEARCH_SOURCE_TIMEOUT_MS || '10000', 10);
+-  if (!Number.isFinite(n)) return 10000;
+-  return Math.min(60000, Math.max(3000, n));
+-})();
+-
+-/** AbortSignal.timeout / 源级死线中断均以 TimeoutError 语义呈现（直接抛出或挂在 cause 上） */
+-function isTimeoutError(err: unknown): boolean {
+-  const candidates: unknown[] = [err, err instanceof Error ? err.cause : undefined];
+-  return candidates.some((e) => e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError'));
+-}
+-
+-/**
+- * 服务端聚合搜索：并行请求所有选中源，任一源失败不影响整体。
+- * 每个源先取第一页并读取 pagecount，再并行抓取后续页（上限 SEARCH_MAX_PAGES），
+- * 整源受 SEARCH_SOURCE_TIMEOUT_MS 总死线约束。
+- * 旧版在浏览器里打满 N 个请求（暴露用户 IP、无法缓存、超时失控），现全部上移。
+- */
+-async function searchSource(source: SourceConfig, wd: string): Promise<SourceSearchOutcome> {
+-  const start = Date.now();
+-  const finish = (outcome: Omit<SourceSearchOutcome, 'ms'>): SourceSearchOutcome => ({
+-    ...outcome,
+-    ms: Date.now() - start,
+-  });
+-
+-  if (!/^https?:\/\//.test(source.url || '')) {
+-    return finish({ sourceKey: source.key, ok: false, list: [], error: '无效的源地址' });
+-  }
+-  // 用户可控地址发起服务端请求，必须先过 SSRF 校验（协议白名单 + 内网/保留地址）
+-  const verdict = await checkUpstreamAllowed(source.url);
+-  if (!verdict.ok) {
+-    return finish({ sourceKey: source.key, ok: false, list: [], error: verdict.reason });
+-  }
+-
+-  // 死线到点中断该源所有在途分页请求，避免后台继续空耗
+-  const controller = new AbortController();
+-  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+-  const deadline = new Promise<SourceSearchOutcome>((resolve) => {
+-    deadlineTimer = setTimeout(() => {
+-      controller.abort(new DOMException('源搜索超时', 'TimeoutError'));
+-      resolve(
+-        finish({
+-          sourceKey: source.key,
+-          ok: false,
+-          list: [],
+-          error: `请求超时（>${Math.round(SEARCH_SOURCE_TIMEOUT_MS / 1000)}s）`,
+-          timedOut: true,
+-        })
+-      );
+-    }, SEARCH_SOURCE_TIMEOUT_MS);
+-  });
+-
+-  const base = source.url.replace(/\/+$/, '');
+-  const fetchPage = async (page: number) => {
+-    const api = `${base}?ac=videolist&wd=${encodeURIComponent(wd)}&pg=${page}`;
+-    const res = await fetchUpstream(api, {
+-      timeoutMs: 8000,
+-      headers: cmsRequestHeaders(),
+-      signal: controller.signal,
+-    });
+-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+-    return parseCmsJson(await res.text());
+-  };
+-
+-  const run = async (): Promise<SourceSearchOutcome> => {
+-    const first = await fetchPage(1);
+-    const list = parseSearchList(first, source);
+-    // 源站真实总页数与配置上限取较小者；pagecount 缺失或非法时视为 1 页
+-    const rawPageCount = parseInt(String((first as { pagecount?: unknown }).pagecount ?? '1'), 10);
+-    const pageCount = Math.min(Number.isFinite(rawPageCount) ? Math.max(1, rawPageCount) : 1, SEARCH_MAX_PAGES);
+-    if (pageCount > 1) {
+-      const extraPages = await Promise.all(
+-        Array.from({ length: pageCount - 1 }, (_, i) => i + 2).map(async (page) => {
+-          try {
+-            return parseSearchList(await fetchPage(page), source);
+-          } catch {
+-            return [];
+-          }
+-        })
+-      );
+-      list.push(...extraPages.flat());
+-    }
+-    return { sourceKey: source.key, ok: true, list };
+-  };
+-
+-  try {
+-    // 死线先到时 run 仍会在后台被 abort 并 reject，必须先挂 catch 防未处理 rejection
+-    const runPromise = run()
+-      .then(finish)
+-      .catch((err: unknown): SourceSearchOutcome =>
+-        finish({
+-          sourceKey: source.key,
+-          ok: false,
+-          list: [],
+-          error: err instanceof Error ? err.message : '请求失败',
+-          timedOut: isTimeoutError(err),
+-        })
+-      );
+-    return await Promise.race([runPromise, deadline]);
+-  } catch (err) {
+-    return finish({
+-      sourceKey: source.key,
+-      ok: false,
+-      list: [],
+-      error: err instanceof Error ? err.message : '请求失败',
+-      timedOut: isTimeoutError(err),
+-    });
+-  } finally {
+-    if (deadlineTimer) clearTimeout(deadlineTimer);
+-  }
+-}
+-
+-/** 合并 + 去重 + 过滤 + 排序，stream 与非 stream 两种模式共用 */
+-function aggregateOutcomes(outcomes: SourceSearchOutcome[], wd: string, filterAdult: boolean): SearchResponse {
+-  const seen = new Set<string>();
+-  let list = outcomes.flatMap((o) => o.list).filter((item) => {
+-    const key = `${item.sourceKey}_${item.vodId}`;
+-    if (seen.has(key)) return false;
+-    seen.add(key);
+-    return true;
+-  });
+-
+-  list = filterAdultResults(list, filterAdult);
+-  // 部分源站做分词/OR 模糊搜索（搜「摔跤吧！爸爸」返回一堆「爸爸XXX」），按关键词过滤
+-  list = filterRelevantResults(list, wd);
+-
+-  // 精确命中（忽略标点差异）排在最前，其余按名称（与旧版一致），名称相同按源名
+-  const exact = normalizeTitle(wd);
+-  list.sort((a, b) => {
+-    const aExact = normalizeTitle(a.name || '') === exact ? 0 : 1;
+-    const bExact = normalizeTitle(b.name || '') === exact ? 0 : 1;
+-    if (aExact !== bExact) return aExact - bExact;
+-    const nameCompare = (a.name || '').localeCompare(b.name || '', 'zh-Hans-CN');
+-    if (nameCompare !== 0) return nameCompare;
+-    return (a.sourceName || '').localeCompare(b.sourceName || '', 'zh-Hans-CN');
+-  });
+-
+-  const failures = outcomes
+-    .filter((o) => !o.ok)
+-    .map((o) => ({ sourceKey: o.sourceKey, error: o.error || '请求失败', timedOut: o.timedOut }));
+-
+-  return { list, failures };
+-}
+-
+-/**
+- * 服务端聚合搜索：
+- * - 默认返回完整 JSON（换源流程使用）；
+- * - `?stream=1` 以 NDJSON 逐源推送（完成一个推一条，健康源的结果不再等坏源超时），
+- *   最终推送聚合后的 done 事件并写入短缓存。
+- */
+-export async function POST(req: Request) {
+-  const guarded = guardRequest(req);
+-  if (guarded) return guarded;
+-
+-  let body: SearchBody;
+-  try {
+-    body = (await req.json()) as SearchBody;
+-  } catch {
+-    return NextResponse.json({ error: '请求格式错误' }, { status: 400 });
+-  }
+-
+-  const wd = (body.wd || '').trim();
+-  if (!wd || wd.length > 100) {
+-    return NextResponse.json({ error: '搜索关键词无效' }, { status: 400 });
+-  }
+-  if (!Array.isArray(body.sources) || body.sources.length === 0) {
+-    return NextResponse.json({ error: '请至少选择一个点播源' }, { status: 400 });
+-  }
+-  const sources = body.sources.slice(0, 50);
+-  const filterAdult = body.filterAdult !== false;
+-
+-  const cacheKey = searchCacheKey(wd, sources, filterAdult);
+-  const cached = getCache<SearchResponse>(cacheKey);
+-  if (cached) {
+-    // 流式模式下缓存命中也要走 done 事件，客户端解析逻辑保持单一
+-    if (new URL(req.url).searchParams.get('stream') === '1') {
+-      const event: SearchStreamEvent = { type: 'done', list: cached.list, failures: cached.failures };
+-      return new Response(JSON.stringify(event) + '\n', {
+-        headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' },
+-      });
+-    }
+-    return NextResponse.json(cached);
+-  }
+-
+-  const isStream = new URL(req.url).searchParams.get('stream') === '1';
+-  if (!isStream) {
+-    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd)));
+-    const payload = aggregateOutcomes(outcomes, wd, filterAdult);
+-    setCache(cacheKey, payload, SEARCH_CACHE_TTL);
+-    return NextResponse.json(payload);
+-  }
+-
+-  const encoder = new TextEncoder();
+-  const stream = new ReadableStream<Uint8Array>({
+-    async start(controller) {
+-      let closed = false;
+-      const send = (event: SearchStreamEvent) => {
+-        if (closed) return;
+-        try {
+-          controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
+-        } catch {
+-          closed = true; // 客户端已断开
+-        }
+-      };
+-
+-      // 逐源结算即推送；outcomes 按下标回填保证聚合顺序稳定
+-      const outcomes: SourceSearchOutcome[] = new Array(sources.length);
+-      await Promise.all(
+-        sources.map(async (source, i) => {
+-          const outcome = await searchSource(source, wd);
+-          outcomes[i] = outcome;
+-          // 中间结果与最终结果共用去重和过滤规则，避免无关/成人条目短暂出现在页面上。
+-          const { list } = aggregateOutcomes([outcome], wd, filterAdult);
+-          send({ type: 'source', ...outcome, list });
+-        })
+-      );
+-
+-      const payload = aggregateOutcomes(outcomes, wd, filterAdult);
+-      setCache(cacheKey, payload, SEARCH_CACHE_TTL);
+-      send({ type: 'done', list: payload.list, failures: payload.failures });
+-      closed = true;
+-      try {
+-        controller.close();
+-      } catch { /* 已断开 */ }
+-    },
+-  });
+-
+-  return new Response(stream, {
+-    headers: {
+-      'Content-Type': 'application/x-ndjson; charset=utf-8',
+-      'Cache-Control': 'no-store',
+-      'X-Accel-Buffering': 'no',
+-    },
+-  });
+-}
++import { NextResponse } from 'next/server';
++import { guardRequest } from '@/lib/api-guard';
++import { cmsRequestHeaders, filterAdultResults, filterRelevantResults, normalizeTitle, parseCmsJson, parseSearchList } from '@/lib/cms-parser';
++import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
++import { checkUpstreamAllowed } from '@/lib/ssrf';
++import type { SearchResponse, SearchStreamEvent, SourceConfig, SourceSearchOutcome } from '@/lib/types';
++
++export const runtime = 'nodejs';
++
++interface SearchBody {
++  wd: string;
++  sources: SourceConfig[];
++  filterAdult?: boolean;
++}
++
++/** 搜索结果短缓存：同一关键词 + 同一组源在 TTL 内直接返回（播放页返回搜索页等场景） */
++const SEARCH_CACHE_TTL = 60 * 1000;
++
++/** 缓存键：wd + 成人过滤 + 排序后的 key/url 集合（避免改名/重建源串缓存） */
++function searchCacheKey(wd: string, sources: SourceConfig[], filterAdult: boolean): string {
 +  const keys = sources
 +    .map((s) => `${String(s?.key || '')}@${typeof s?.url === 'string' ? s.url.replace(/\/+$/, '') : ''}`)
 +    .sort()
 +    .join('|');
 +  return `search:${wd}\n${filterAdult ? 1 : 0}\n${keys}`;
- }
- 
- /**
-@@ -56,7 +59,7 @@ function isTimeoutError(err: unknown): boolean {
-  * 整源受 SEARCH_SOURCE_TIMEOUT_MS 总死线约束。
-  * 旧版在浏览器里打满 N 个请求（暴露用户 IP、无法缓存、超时失控），现全部上移。
-  */
--async function searchSource(source: SourceConfig, wd: string): Promise<SourceSearchOutcome> {
++}
++
++/**
++ * 每个源最多抓取的页数。
++ * 第一页响应会带回 pagecount（源站真实总页数），实际抓取页数 = min(pagecount, 该值)。
++ * 默认 5；页与页之间并行请求，单页失败只丢弃该页。
++ */
++const SEARCH_MAX_PAGES = (() => {
++  const n = parseInt(process.env.SEARCH_MAX_PAGES || '5', 10);
++  if (!Number.isFinite(n)) return 5;
++  return Math.min(50, Math.max(1, n));
++})();
++
++/**
++ * 单源总死线（毫秒）：该源所有分页请求必须在时限内完成，到点中断在途请求并标记超时。
++ * 没有它时慢源最坏要等「首页 8s + 后续页并行 8s」，拖垮整体响应。
++ * 环境变量 SEARCH_SOURCE_TIMEOUT_MS 可配，默认 10s。
++ */
++const SEARCH_SOURCE_TIMEOUT_MS = (() => {
++  const n = parseInt(process.env.SEARCH_SOURCE_TIMEOUT_MS || '10000', 10);
++  if (!Number.isFinite(n)) return 10000;
++  return Math.min(60000, Math.max(3000, n));
++})();
++
++/** AbortSignal.timeout / 源级死线中断均以 TimeoutError 语义呈现（直接抛出或挂在 cause 上） */
++function isTimeoutError(err: unknown): boolean {
++  const candidates: unknown[] = [err, err instanceof Error ? err.cause : undefined];
++  return candidates.some((e) => e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError'));
++}
++
++/**
++ * 服务端聚合搜索：并行请求所有选中源，任一源失败不影响整体。
++ * 每个源先取第一页并读取 pagecount，再并行抓取后续页（上限 SEARCH_MAX_PAGES），
++ * 整源受 SEARCH_SOURCE_TIMEOUT_MS 总死线约束。
++ * 旧版在浏览器里打满 N 个请求（暴露用户 IP、无法缓存、超时失控），现全部上移。
++ */
 +async function searchSource(source: SourceConfig, wd: string, reqSignal?: AbortSignal): Promise<SourceSearchOutcome> {
-   const start = Date.now();
-   const finish = (outcome: Omit<SourceSearchOutcome, 'ms'>): SourceSearchOutcome => ({
-     ...outcome,
-@@ -72,8 +75,13 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
-     return finish({ sourceKey: source.key, ok: false, list: [], error: verdict.reason });
-   }
- 
--  // 死线到点中断该源所有在途分页请求，避免后台继续空耗
++  const start = Date.now();
++  const finish = (outcome: Omit<SourceSearchOutcome, 'ms'>): SourceSearchOutcome => ({
++    ...outcome,
++    ms: Date.now() - start,
++  });
++
++  if (!/^https?:\/\//.test(source.url || '')) {
++    return finish({ sourceKey: source.key, ok: false, list: [], error: '无效的源地址' });
++  }
++  // 用户可控地址发起服务端请求，必须先过 SSRF 校验（协议白名单 + 内网/保留地址）
++  const verdict = await checkUpstreamAllowed(source.url);
++  if (!verdict.ok) {
++    return finish({ sourceKey: source.key, ok: false, list: [], error: verdict.reason });
++  }
++
 +  // 死线到点或客户端断开时中断该源所有在途分页请求，避免后台继续空耗
-   const controller = new AbortController();
++  const controller = new AbortController();
 +  const onReqAbort = () => controller.abort(reqSignal?.reason);
 +  if (reqSignal) {
 +    if (reqSignal.aborted) controller.abort(reqSignal.reason);
 +    else reqSignal.addEventListener('abort', onReqAbort, { once: true });
 +  }
-   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-   const deadline = new Promise<SourceSearchOutcome>((resolve) => {
-     deadlineTimer = setTimeout(() => {
-@@ -147,6 +155,7 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
-     });
-   } finally {
-     if (deadlineTimer) clearTimeout(deadlineTimer);
-+    if (reqSignal) reqSignal.removeEventListener('abort', onReqAbort);
-   }
- }
- 
-@@ -224,7 +233,7 @@ export async function POST(req: Request) {
- 
-   const isStream = new URL(req.url).searchParams.get('stream') === '1';
-   if (!isStream) {
--    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd)));
-+    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd, req.signal)));
-     const payload = aggregateOutcomes(outcomes, wd, filterAdult);
-     setCache(cacheKey, payload, SEARCH_CACHE_TTL);
-     return NextResponse.json(payload);
-@@ -247,7 +256,7 @@ export async function POST(req: Request) {
-       const outcomes: SourceSearchOutcome[] = new Array(sources.length);
-       await Promise.all(
-         sources.map(async (source, i) => {
--          const outcome = await searchSource(source, wd);
-+          const outcome = await searchSource(source, wd, req.signal);
-           outcomes[i] = outcome;
-           // 中间结果与最终结果共用去重和过滤规则，避免无关/成人条目短暂出现在页面上。
-           const { list } = aggregateOutcomes([outcome], wd, filterAdult);
-diff --git a/src/app/api/source-list/route.test.ts b/src/app/api/source-list/route.test.ts
-index 58fdf20..3030fa2 100644
---- a/src/app/api/source-list/route.test.ts
-+++ b/src/app/api/source-list/route.test.ts
-@@ -17,15 +17,19 @@ const state = vi.hoisted(() => ({
-   liveAllowed: true as boolean,
- }));
- 
--vi.mock('@/lib/fetch-utils', () => ({
--  fetchUpstream: vi.fn(
--    async () =>
--      new Response(state.rawText ?? JSON.stringify(state.body), {
--        status: 200,
--        headers: { 'content-type': 'application/json' },
--      })
--  ),
--}));
-+vi.mock('@/lib/fetch-utils', async (importOriginal) => {
-+  const actual = await importOriginal<typeof import('@/lib/fetch-utils')>();
-+  return {
-+    ...actual,
-+    fetchUpstream: vi.fn(
-+      async () =>
-+        new Response(state.rawText ?? JSON.stringify(state.body), {
-+          status: 200,
-+          headers: { 'content-type': 'application/json' },
++  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
++  const deadline = new Promise<SourceSearchOutcome>((resolve) => {
++    deadlineTimer = setTimeout(() => {
++      controller.abort(new DOMException('源搜索超时', 'TimeoutError'));
++      resolve(
++        finish({
++          sourceKey: source.key,
++          ok: false,
++          list: [],
++          error: `请求超时（>${Math.round(SEARCH_SOURCE_TIMEOUT_MS / 1000)}s）`,
++          timedOut: true,
 +        })
-+    ),
++      );
++    }, SEARCH_SOURCE_TIMEOUT_MS);
++  });
++
++  const base = source.url.replace(/\/+$/, '');
++  const fetchPage = async (page: number) => {
++    const api = `${base}?ac=videolist&wd=${encodeURIComponent(wd)}&pg=${page}`;
++    const res = await fetchUpstream(api, {
++      timeoutMs: 8000,
++      headers: cmsRequestHeaders(),
++      signal: controller.signal,
++    });
++    if (!res.ok) throw new Error(`HTTP ${res.status}`);
++    return parseCmsJson(await res.text());
 +  };
-+});
- 
- vi.mock('@/lib/ssrf', () => ({
-   checkUpstreamAllowed: vi.fn(async () => ({ ok: true })),
-diff --git a/src/app/api/source-list/route.ts b/src/app/api/source-list/route.ts
-index aea29b7..e6d0645 100644
---- a/src/app/api/source-list/route.ts
-+++ b/src/app/api/source-list/route.ts
-@@ -1,7 +1,7 @@
- import { NextResponse } from 'next/server';
- import { guardRequest } from '@/lib/api-guard';
- import { checkLiveUrlAllowed, checkUpstreamAllowed, isValidProxyUrl } from '@/lib/ssrf';
--import { fetchUpstream } from '@/lib/fetch-utils';
-+import { fetchUpstream, readTextWithLimit } from '@/lib/fetch-utils';
- import { describeParseStats, parseSubscriptionJson, parseSubscriptionPayload, withSkipped } from '@/lib/tvbox-parser';
- import type { SourceListPayload } from '@/lib/types';
- 
-@@ -36,8 +36,8 @@ export async function GET(req: Request) {
-     if (!res.ok) {
-       return NextResponse.json({ error: `订阅地址返回 HTTP ${res.status}` }, { status: 502 });
-     }
--    // 读文本而非 res.json()：部分配置带注释/尾随逗号，需要宽容解析
--    const text = await res.text();
-+    // 读文本而非 res.json()：部分配置带注释/尾随逗号，需要宽容解析（限制最大 5MB 防 OOM）
-+    const text = await readTextWithLimit(res, 5 * 1024 * 1024);
- 
-     let parsed;
-     try {
-diff --git a/src/app/watch/page.tsx b/src/app/watch/page.tsx
-index a9cba19..5f4d994 100644
---- a/src/app/watch/page.tsx
-+++ b/src/app/watch/page.tsx
-@@ -152,6 +152,10 @@ function WatchContent() {
- 
-   const goEpisode = useCallback(
-     (index: number) => {
-+      if (autoNextTimer.current) {
-+        clearTimeout(autoNextTimer.current);
-+        autoNextTimer.current = null;
-+      }
-       const sp = new URLSearchParams(searchParams.toString());
-       sp.set('index', String(index));
-       sp.set('url', episodes[index] || directUrl);
-diff --git a/src/components/auth.tsx b/src/components/auth.tsx
-index 11e5c38..aecf590 100644
---- a/src/components/auth.tsx
-+++ b/src/components/auth.tsx
-@@ -59,6 +59,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
-         setSetupRequired(!s.passwordRequired);
-         setVersion(s.version);
-         setChecked(true);
-+        // 直达 /watch /live 或关闭首页推荐时无 401 触发点，未验证时直接弹出登录框
-+        if (!s.verified) {
-+          setModalOpen(true);
-+        }
-       })
-       .catch(() => {
-         if (!cancelled) setChecked(true);
-diff --git a/src/components/download-manager.tsx b/src/components/download-manager.tsx
-index 3738881..96fa892 100644
---- a/src/components/download-manager.tsx
-+++ b/src/components/download-manager.tsx
-@@ -203,11 +203,8 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
-     const onAdd = (e: Event) => {
-       const detail = (e as CustomEvent<AddDownloadPayload>).detail;
-       if (!detail?.url || !detail?.title) return;
--      // 无 Cache Storage（HTTP 访问 / 老浏览器）时下载必然失败——分片无处暂存。
--      // 在入队这一步就讲清楚，别让用户等到任务跑到一半才看到报错
-       if (!supportsChunkCache()) {
--        toast('当前环境不支持下载缓存（需通过 HTTPS 访问），无法下载', 'error');
--        return;
-+        toast('当前为 HTTP 环境，将使用单线程流式下载（不支持断点续传）', 'info');
-       }
-       void (async () => {
-         const format = detail.format ?? 'MP4';
-@@ -274,6 +271,11 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
-       await updateEntry(entry.id, { status: 'paused' });
-       return;
-     }
-+    if (handle && entry.status === 'paused') {
-+      handle.pause.resume();
-+      await updateEntry(entry.id, { status: 'downloading' });
-+      return;
++
++  const run = async (): Promise<SourceSearchOutcome> => {
++    const first = await fetchPage(1);
++    const list = parseSearchList(first, source);
++    // 源站真实总页数与配置上限取较小者；pagecount 缺失或非法时视为 1 页
++    const rawPageCount = parseInt(String((first as { pagecount?: unknown }).pagecount ?? '1'), 10);
++    const pageCount = Math.min(Number.isFinite(rawPageCount) ? Math.max(1, rawPageCount) : 1, SEARCH_MAX_PAGES);
++    if (pageCount > 1) {
++      const extraPages = await Promise.all(
++        Array.from({ length: pageCount - 1 }, (_, i) => i + 2).map(async (page) => {
++          try {
++            return parseSearchList(await fetchPage(page), source);
++          } catch {
++            return [];
++          }
++        })
++      );
++      list.push(...extraPages.flat());
 +    }
-     if (entry.status === 'paused' || entry.status === 'waiting' || entry.status === 'error') {
-       // 恢复：需要用户手势内重选保存目标（浏览器限制）
-       try {
-@@ -326,6 +328,7 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
-     const handle = running.current.get(entry.id);
-     if (handle) {
-       handle.abort.abort();
-+      handle.pause.destroy();
-       running.current.delete(entry.id);
-     }
-     // 排队中尚未启动的 writer、或正在下载的目标都要释放，否则 .crswap / 文件锁会残留。
-diff --git a/src/components/live-player.tsx b/src/components/live-player.tsx
-index ddfdf56..78a8d19 100644
---- a/src/components/live-player.tsx
-+++ b/src/components/live-player.tsx
-@@ -7,6 +7,7 @@ import { Spinner } from './states';
- import { prefersTouchPointer } from '@/lib/touch-pointer';
- import { ART_DEFAULT_CONTROL_HIDE_MS, TOUCH_CONTROL_HIDE_MS } from '@/lib/control-hide';
- import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
-+import { withBasePath } from '@/lib/base-path';
- 
- /**
-  * 直播播放器：与点播 player-shell 完全独立。
-@@ -19,9 +20,9 @@ import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
-  */
- 
- /** 代理地址前缀（新旧形式 /api/live/stream/… 与 /api/live/stream?url=… 的共同前缀，用于防二次代理） */
--const STREAM_PROXY_PREFIX = '/api/live/stream';
-+const STREAM_PROXY_PREFIX = withBasePath('/api/live/stream');
- /** 代理地址（查询串形式：路径里的 %2F 会被 EdgeOne 等网关归一化，查询串不受影响） */
--const STREAM_PROXY_BASE = '/api/live/stream?url=';
-+const STREAM_PROXY_BASE = withBasePath('/api/live/stream?url=');
- 
- export function isFlvUrl(url: string): boolean {
-   return /\.flv(\?|$)/i.test(url);
-@@ -361,8 +362,8 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoo
-       }
-     });
-     art.on('video:error', () => {
--      // mpegts 走自身 ERROR 事件；这里兜底其它未知错误
--      if (!mpegtsRef.current) setError('视频播放失败，请尝试其他频道');
-+      // mpegts 与 setupNative 均自带错误处理及代理回退；这里仅兜底其它未知错误，避免回退瞬间闪现报错遮罩
-+      if (!mpegtsRef.current && !nativeCleanup) setError('视频播放失败，请尝试其他频道');
-     });
-     art.on('ready', () => {
-       // 直播隐藏进度条（ArtPlayer 无原生 isLive 开关）
-@@ -417,7 +418,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, volumeBoo
-         <div
-           className="absolute inset-0 bg-black pointer-events-none"
-           style={{
--            backgroundImage: 'url(/player-poster.png)',
-+            backgroundImage: `url(${withBasePath('/player-poster.png')})`,
-             backgroundSize: 'contain',
-             backgroundPosition: 'center',
-             backgroundRepeat: 'no-repeat',
-diff --git a/src/components/player-shell.tsx b/src/components/player-shell.tsx
-index 0b89b58..83ac888 100644
---- a/src/components/player-shell.tsx
-+++ b/src/components/player-shell.tsx
-@@ -14,6 +14,7 @@ import { attachVolumeBoost, type VolumeBoostHandle } from '@/lib/volume-boost';
- import { CONTROL_SHOW_CLASS, syncMiniProgressBar } from '@/lib/mini-progress-bar';
- import { loadCacheSettings } from '@/lib/video-cache';
- import { formatTime } from '@/lib/utils';
-+import { withBasePath } from '@/lib/base-path';
- import { prefersTouchPointer } from '@/lib/touch-pointer';
- import {
-   findActiveSegment,
-@@ -468,13 +469,15 @@ export function PlayerShell({
-         case 'retry': {
-           // 前两次重试保留直连；达到退避阈值或清单级错误时升级为代理形式
-           // （同源 cookie 鉴权，规避 CORS/防盗链/分片被拒）
-+          const proxyPrefix = withBasePath('/api/proxy');
-           if (
-             allowProxyFallback &&
-+            !mediaUrl.startsWith(proxyPrefix) &&
-             !mediaUrl.startsWith('/api/proxy') &&
-             (decision.attempt >= 2 || data.details === 'manifestLoadError')
-           ) {
-             showHint('直连失败，改用代理重试...');
--            setupHls(video, `/api/proxy?url=${encodeURIComponent(mediaUrl)}`, false);
-+            setupHls(video, `${proxyPrefix}?url=${encodeURIComponent(mediaUrl)}`, false);
-             return;
-           }
-           showHint(`${decision.reason}（第 ${decision.attempt} 次）...`);
-@@ -522,9 +525,11 @@ export function PlayerShell({
-     endedRef.current = false;
-     updateSkipPrompt(null);
-     setUndoSkip(null);
-+    recoveryRef.current?.dispose();
-     recoveryRef.current = new PlaybackRecovery();
--    // 换集时清掉上一集的预取窗口，避免带宽被旧集占用
-+    // 换集时清掉上一集与下一集的预取窗口，避免带宽被旧集占用
-     getVideoPrefetcher().stop();
-+    getNextEpisodePrefetcher().stop();
-     setError('');
-     setShowPoster(true);
-     const art = artRef.current;
-@@ -1005,6 +1010,7 @@ export function PlayerShell({
-       hlsRef.current = null;
-       recoveryRef.current?.dispose();
-       getVideoPrefetcher().stop();
-+      getNextEpisodePrefetcher().stop();
-       // 播放页可能仍持有读取接口：销毁前显式置空，避免「记录当前」读到已销毁实例
-       propsRef.current.onPlayerApi?.(null);
-       art.destroy();
-@@ -1105,7 +1111,7 @@ export function PlayerShell({
-         <div
-           className="absolute inset-0 bg-black pointer-events-none"
-           style={{
--            backgroundImage: 'url(/player-poster.png)',
-+            backgroundImage: `url(${withBasePath('/player-poster.png')})`,
-             backgroundSize: 'contain',
-             backgroundPosition: 'center',
-             backgroundRepeat: 'no-repeat',
-diff --git a/src/components/site-footer.tsx b/src/components/site-footer.tsx
-index 3665ce9..960851f 100644
---- a/src/components/site-footer.tsx
-+++ b/src/components/site-footer.tsx
-@@ -30,7 +30,12 @@ function useUpstreamUpdate(current: string | null): UpstreamUpdate | null {
-     }
-     // 按当前版本隔离缓存到 sessionStorage：一次会话最多请求一次 GitHub API
-     const cacheKey = `upstream-latest-tag:${current}`;
--    const cached = sessionStorage.getItem(cacheKey);
-+    let cached: string | null = null;
-+    try {
-+      cached = sessionStorage.getItem(cacheKey);
-+    } catch {
-+      /* 隐私模式 / 沙箱 iframe 下 sessionStorage 不可读，降级直查 */
-+    }
-     if (cached) {
-       setState(
-         compareVersions(cached, current) > 0
-diff --git a/src/lib/auth.ts b/src/lib/auth.ts
-index 3bf2994..eacdd5c 100644
---- a/src/lib/auth.ts
-+++ b/src/lib/auth.ts
-@@ -61,7 +61,7 @@ export function checkPassword(input: string): boolean {
-   return crypto.timingSafeEqual(a, b);
- }
- 
--/** 从请求 Cookie 中解析会话 */
-+/** 从请求 Cookie 中解析会话（容忍畸形编码与同名旧路径 Cookie 残留） */
- export function sessionFromCookieHeader(cookieHeader: string | null): boolean {
-   if (!cookieHeader) return false;
-   const cookies = cookieHeader.split(';');
-@@ -69,8 +69,12 @@ export function sessionFromCookieHeader(cookieHeader: string | null): boolean {
-     const eq = c.indexOf('=');
-     if (eq === -1) continue;
-     const name = c.slice(0, eq).trim();
--    if (name === SESSION_COOKIE) {
--      return verifySession(decodeURIComponent(c.slice(eq + 1).trim()));
-+    if (name !== SESSION_COOKIE) continue;
-+    try {
-+      const val = decodeURIComponent(c.slice(eq + 1).trim());
-+      if (verifySession(val)) return true;
-+    } catch {
-+      // 畸形百分号编码忽略并继续检查后续同名 Cookie
-     }
-   }
-   return false;
-@@ -81,11 +85,21 @@ export function sessionFromCookieHeader(cookieHeader: string | null): boolean {
- const attemptMap = new Map<string, { count: number; resetAt: number }>();
- const MAX_ATTEMPTS = 10;
- const WINDOW_MS = 10 * 60 * 1000;
-+const MAX_ATTEMPT_ENTRIES = 5000;
- 
- export function checkRateLimit(ip: string): boolean {
-   const now = Date.now();
-   const entry = attemptMap.get(ip);
-   if (!entry || now > entry.resetAt) {
-+    if (attemptMap.size >= MAX_ATTEMPT_ENTRIES) {
-+      for (const [k, v] of attemptMap) {
-+        if (now > v.resetAt) attemptMap.delete(k);
-+      }
-+      if (attemptMap.size >= MAX_ATTEMPT_ENTRIES) {
-+        const oldest = attemptMap.keys().next().value;
-+        if (oldest !== undefined) attemptMap.delete(oldest);
-+      }
-+    }
-     attemptMap.set(ip, { count: 1, resetAt: now + WINDOW_MS });
-     return true;
-   }
-diff --git a/src/lib/db.ts b/src/lib/db.ts
-index a46fc87..e02456e 100644
---- a/src/lib/db.ts
-+++ b/src/lib/db.ts
-@@ -249,18 +249,25 @@ export async function importConfig(content: string): Promise<void> {
-   }
- 
-   if (typeof data['viewingHistory'] === 'string') {
--    // 兼容旧版历史结构（含全集 URL 列表），只迁移定位信息
--    const legacy = JSON.parse(data['viewingHistory']) as Record<string, unknown>[];
--    for (const item of legacy.slice(0, MAX_HISTORY)) {
--      const sourceKey = String(item.sourceCode || item.sourceName || '');
--      const vodId = String(item.vod_id || '');
-+    // 同时兼容 v2（sourceKey/vodId/totalEpisodes/pic/sourceUrl）与 v1 旧版历史结构
-+    const parsed = JSON.parse(data['viewingHistory']) as Record<string, unknown>[];
-+    for (const item of parsed.slice(0, MAX_HISTORY)) {
-+      const sourceKey = String(item.sourceKey || item.sourceCode || item.sourceName || '');
-+      const vodId = String(item.vodId || item.vod_id || '');
-       const title = String(item.title || '未知视频');
-       if (!sourceKey || !vodId) continue;
--      const totalEpisodes = Array.isArray(item.episodes) ? item.episodes.length : 0;
-+      const totalEpisodes =
-+        typeof item.totalEpisodes === 'number'
-+          ? item.totalEpisodes
-+          : Array.isArray(item.episodes)
-+            ? item.episodes.length
-+            : 0;
-       await upsertHistory({
-         sourceKey,
-         vodId,
-         title,
-+        pic: typeof item.pic === 'string' ? item.pic : undefined,
-+        sourceUrl: typeof item.sourceUrl === 'string' ? item.sourceUrl : undefined,
-         episodeIndex: typeof item.episodeIndex === 'number' ? item.episodeIndex : 0,
-         totalEpisodes,
-         playbackPosition: typeof item.playbackPosition === 'number' ? item.playbackPosition : 0,
-diff --git a/src/lib/fetch-utils.ts b/src/lib/fetch-utils.ts
-index c13e388..c421a5b 100644
---- a/src/lib/fetch-utils.ts
-+++ b/src/lib/fetch-utils.ts
-@@ -2,6 +2,11 @@
- 
- import { allowLivePrivate, checkLiveUrlAllowed, checkUpstreamAllowed, runWithSSRFProtection } from './ssrf';
- 
-+/** 识别 fetchWithSafeRedirects / 连接层抛出的 SSRF 拒绝错误 */
-+export function isSSRFRejection(err: unknown): boolean {
-+  return err instanceof Error && /被拒绝/.test(err.message);
++    return { sourceKey: source.key, ok: true, list };
++  };
++
++  try {
++    // 死线先到时 run 仍会在后台被 abort 并 reject，必须先挂 catch 防未处理 rejection
++    const runPromise = run()
++      .then(finish)
++      .catch((err: unknown): SourceSearchOutcome =>
++        finish({
++          sourceKey: source.key,
++          ok: false,
++          list: [],
++          error: err instanceof Error ? err.message : '请求失败',
++          timedOut: isTimeoutError(err),
++        })
++      );
++    return await Promise.race([runPromise, deadline]);
++  } catch (err) {
++    return finish({
++      sourceKey: source.key,
++      ok: false,
++      list: [],
++      error: err instanceof Error ? err.message : '请求失败',
++      timedOut: isTimeoutError(err),
++    });
++  } finally {
++    if (deadlineTimer) clearTimeout(deadlineTimer);
++    if (reqSignal) reqSignal.removeEventListener('abort', onReqAbort);
++  }
 +}
 +
- export interface FetchOptions extends RequestInit {
-   timeoutMs?: number;
-   retries?: number;
-@@ -114,32 +119,41 @@ export async function fetchWithSafeRedirects(
-     let current = url;
-     // headerTimeout 超时即 abort 内部 controller；外部 signal（调用方死线/客户端断开）链入同一 controller
-     const controller = new AbortController();
-+    const onExternalAbort = () => controller.abort(init.signal?.reason);
-     if (init.signal) {
-       if (init.signal.aborted) controller.abort(init.signal.reason);
--      else init.signal.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true });
-+      else init.signal.addEventListener('abort', onExternalAbort, { once: true });
-     }
--    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
--      const verdict = allowPrivate
--        ? await checkLiveUrlAllowed(current)
--        : await checkUpstreamAllowed(current);
--      if (!verdict.ok) {
--        throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
-+    try {
-+      for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-+        const verdict = allowPrivate
-+          ? await checkLiveUrlAllowed(current)
-+          : await checkUpstreamAllowed(current);
-+        if (!verdict.ok) {
-+          throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
-+        }
-+        const timer = headerTimeoutMs ? setTimeout(() => controller.abort(), headerTimeoutMs) : null;
-+        let res: Response;
-+        try {
-+          res = await fetch(current, { ...init, signal: controller.signal, redirect: 'manual' });
-+        } catch (err: unknown) {
-+          normalizeSSRFError(err);
-+        } finally {
-+          if (timer) clearTimeout(timer);
-+        }
-+        if (!REDIRECT_STATUSES.has(res.status)) return { res, finalUrl: current };
-+        const location = res.headers.get('location');
-+        if (!location) return { res, finalUrl: current };
-+        // 丢弃 3xx 响应体，避免 undici 连接池泄漏
-+        await res.body?.cancel().catch(() => {});
-+        current = new URL(location, current).href;
-       }
--      const timer = headerTimeoutMs ? setTimeout(() => controller.abort(), headerTimeoutMs) : null;
--      let res: Response;
--      try {
--        res = await fetch(current, { ...init, signal: controller.signal, redirect: 'manual' });
--      } catch (err: unknown) {
--        normalizeSSRFError(err);
--      } finally {
--        if (timer) clearTimeout(timer);
-+      throw new Error('重定向次数过多');
-+    } finally {
-+      if (init.signal) {
-+        init.signal.removeEventListener('abort', onExternalAbort);
-       }
--      if (!REDIRECT_STATUSES.has(res.status)) return { res, finalUrl: current };
--      const location = res.headers.get('location');
--      if (!location) return { res, finalUrl: current };
--      current = new URL(location, current).href;
-     }
--    throw new Error('重定向次数过多');
-   });
- }
- 
-@@ -152,13 +166,16 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
-   const { timeoutMs = 8000, retries = 0, safeRedirects = true, allowPrivate = false, ...init } = options;
-   // 与 fetchWithSafeRedirects 同一口径（#980）：连接层放行内网＝直播口径 + 部署开关
-   const connectAllowPrivate = allowPrivate && allowLivePrivate();
--  // 外部 signal（调用方的总死线中断）与单次超时合并：任一触发即中断请求
--  const timeoutSignal = AbortSignal.timeout(timeoutMs);
--  const signal = init.signal
--    ? AbortSignal.any([init.signal, timeoutSignal])
--    : timeoutSignal;
-   let lastError: unknown;
-   for (let attempt = 0; attempt <= retries; attempt++) {
-+    if (init.signal?.aborted) {
-+      throw init.signal.reason instanceof Error ? init.signal.reason : new DOMException('Aborted', 'AbortError');
++/** 合并 + 去重 + 过滤 + 排序，stream 与非 stream 两种模式共用 */
++function aggregateOutcomes(outcomes: SourceSearchOutcome[], wd: string, filterAdult: boolean): SearchResponse {
++  const seen = new Set<string>();
++  let list = outcomes.flatMap((o) => o.list).filter((item) => {
++    const key = `${item.sourceKey}_${item.vodId}`;
++    if (seen.has(key)) return false;
++    seen.add(key);
++    return true;
++  });
++
++  list = filterAdultResults(list, filterAdult);
++  // 部分源站做分词/OR 模糊搜索（搜「摔跤吧！爸爸」返回一堆「爸爸XXX」），按关键词过滤
++  list = filterRelevantResults(list, wd);
++
++  // 精确命中（忽略标点差异）排在最前，其余按名称（与旧版一致），名称相同按源名
++  const exact = normalizeTitle(wd);
++  list.sort((a, b) => {
++    const aExact = normalizeTitle(a.name || '') === exact ? 0 : 1;
++    const bExact = normalizeTitle(b.name || '') === exact ? 0 : 1;
++    if (aExact !== bExact) return aExact - bExact;
++    const nameCompare = (a.name || '').localeCompare(b.name || '', 'zh-Hans-CN');
++    if (nameCompare !== 0) return nameCompare;
++    return (a.sourceName || '').localeCompare(b.sourceName || '', 'zh-Hans-CN');
++  });
++
++  const failures = outcomes
++    .filter((o) => !o.ok)
++    .map((o) => ({ sourceKey: o.sourceKey, error: o.error || '请求失败', timedOut: o.timedOut }));
++
++  return { list, failures };
++}
++
++/**
++ * 服务端聚合搜索：
++ * - 默认返回完整 JSON（换源流程使用）；
++ * - `?stream=1` 以 NDJSON 逐源推送（完成一个推一条，健康源的结果不再等坏源超时），
++ *   最终推送聚合后的 done 事件并写入短缓存。
++ */
++export async function POST(req: Request) {
++  const guarded = guardRequest(req);
++  if (guarded) return guarded;
++
++  let body: SearchBody;
++  try {
++    body = (await req.json()) as SearchBody;
++  } catch {
++    return NextResponse.json({ error: '请求格式错误' }, { status: 400 });
++  }
++
++  const wd = (body.wd || '').trim();
++  if (!wd || wd.length > 100) {
++    return NextResponse.json({ error: '搜索关键词无效' }, { status: 400 });
++  }
++  if (!Array.isArray(body.sources) || body.sources.length === 0) {
++    return NextResponse.json({ error: '请至少选择一个点播源' }, { status: 400 });
++  }
++  const sources = body.sources.slice(0, 50);
++  const filterAdult = body.filterAdult !== false;
++
++  const cacheKey = searchCacheKey(wd, sources, filterAdult);
++  const cached = getCache<SearchResponse>(cacheKey);
++  if (cached) {
++    // 流式模式下缓存命中也要走 done 事件，客户端解析逻辑保持单一
++    if (new URL(req.url).searchParams.get('stream') === '1') {
++      const event: SearchStreamEvent = { type: 'done', list: cached.list, failures: cached.failures };
++      return new Response(JSON.stringify(event) + '\n', {
++        headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' },
++      });
 +    }
-+    // 每次尝试独立创建超时信号，避免首次超时后后续重试全部瞬间失败
-+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-+    const signal = init.signal
-+      ? AbortSignal.any([init.signal, timeoutSignal])
-+      : timeoutSignal;
-     try {
-       if (!safeRedirects) {
-         // 这条快捷路径不经过 fetchWithSafeRedirects 的逐跳预检，原本只靠连接层
-@@ -186,6 +203,8 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
-       return await fetchWithSafeRedirects(url, { ...init, signal }, { allowPrivate });
-     } catch (err) {
-       lastError = err;
-+      // 外部中止或 SSRF 拒绝无需重试
-+      if (init.signal?.aborted || isSSRFRejection(err)) break;
-     }
-   }
-   throw lastError instanceof Error ? lastError : new Error('上游请求失败');
-@@ -198,6 +217,32 @@ export async function fetchUpstreamJson<T = unknown>(url: string, options: Fetch
-   return data;
- }
- 
-+/** 带字节上限的文本读取，防止异常上游大响应体耗尽内存 */
-+export async function readTextWithLimit(res: Response, maxBytes: number): Promise<string> {
-+  if (!res.body) return '';
++    return NextResponse.json(cached);
++  }
++
++  const isStream = new URL(req.url).searchParams.get('stream') === '1';
++  if (!isStream) {
++    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd, req.signal)));
++    const payload = aggregateOutcomes(outcomes, wd, filterAdult);
++    setCache(cacheKey, payload, SEARCH_CACHE_TTL);
++    return NextResponse.json(payload);
++  }
++
++  const encoder = new TextEncoder();
++  const stream = new ReadableStream<Uint8Array>({
++    async start(controller) {
++      let closed = false;
++      const send = (event: SearchStreamEvent) => {
++        if (closed) return;
++        try {
++          controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
++        } catch {
++          closed = true; // 客户端已断开
++        }
++      };
++
++      // 逐源结算即推送；outcomes 按下标回填保证聚合顺序稳定
++      const outcomes: SourceSearchOutcome[] = new Array(sources.length);
++      await Promise.all(
++        sources.map(async (source, i) => {
++          const outcome = await searchSource(source, wd, req.signal);
++          outcomes[i] = outcome;
++          // 中间结果与最终结果共用去重和过滤规则，避免无关/成人条目短暂出现在页面上。
++          const { list } = aggregateOutcomes([outcome], wd, filterAdult);
++          send({ type: 'source', ...outcome, list });
++        })
++      );
++
++      const payload = aggregateOutcomes(outcomes, wd, filterAdult);
++      setCache(cacheKey, payload, SEARCH_CACHE_TTL);
++      send({ type: 'done', list: payload.list, failures: payload.failures });
++      closed = true;
++      try {
++        controller.close();
++      } catch { /* 已断开 */ }
++    },
++  });
++
++  return new Response(stream, {
++    headers: {
++      'Content-Type': 'application/x-ndjson; charset=utf-8',
++      'Cache-Control': 'no-store',
++      'X-Accel-Buffering': 'no',
++    },
++  });
++}
+diff --git a/src/lib/quality-probe.ts b/src/lib/quality-probe.ts
+index 8250f10..dbd8216 100644
+--- a/src/lib/quality-probe.ts
++++ b/src/lib/quality-probe.ts
+@@ -1,419 +1,420 @@
+-import {
+-  decryptAes128CbcPrefix,
+-  looksLikeMp4,
+-  parseMp4VideoResolution,
+-  parseTsVideoResolution,
+-} from './codec-parse';
+-import { cmsRequestHeaders, parseCmsJson, parseDetail, parseDetailPageHtml } from './cms-parser';
+-import { fetchUpstream } from './fetch-utils';
+-import { inferHeightFromBitrate } from './quality';
+-import { checkUpstreamAllowed } from './ssrf';
+-import type { QualityProbeItem, QualityProbeResult, SourceConfig } from './types';
+-
+-/**
+- * 服务端画质探测。
+- *
+- * 画质不在 CMS 搜索接口里，只写在 m3u8 内部（#EXT-X-STREAM-INF 的 RESOLUTION），
+- * 所以「搜索阶段就知道哪个源是 1080P」只能靠真实拉取一次播放列表。
+- *
+- * 两级策略：
+- * 1. 多码率源：master playlist 里就有各档位分辨率，解析文本即可（最快）；
+- * 2. 单码率源（大量采集站如此）：m3u8 里什么都没有，下沉到分片本身，
+- *    从 H.264 的 SPS / MP4 的 VisualSampleEntry 里把分辨率挖出来。
+- *
+- * 剩下的盲区只有两种，前端按「未知」而非「标清」展示：
+- * - HEVC/H.265 的 TS 分片（SPS 跳过逻辑复杂，暂无可靠实现）；
+- * - 有防盗链或要求特殊鉴权的源：请求被拒。
+- */
+-
+-/** m3u8 读取上限：master playlist 通常 < 1KB，媒体列表可能几百 KB，只读够解析的头部 */
+-const M3U8_MAX_BYTES = 64 * 1024;
+-
+-/** 分片前缀：SPS / moov 必然在开头，96KB 足够，不必为几十 MB 的分片买单 */
+-const SEGMENT_PREFIX_BYTES = 96 * 1024;
+-
+-/** fMP4 的 init segment 很小，moov 就在里面 */
+-const INIT_PREFIX_BYTES = 64 * 1024;
+-
+-/**
+- * 单条探测总死线。
+- * 一次探测要串行走 3~5 跳（列表接口 → m3u8 → init/分片 → 可能还有 AES key），
+- * 机房到国内源站的 RTT 远高于本地开发：8s 在线上经常只够握两次手，
+- * 于是可用源被误判成「未测到」。放宽到 12s，单跳仍各自受 6s 限制。
+- */
+-export const QUALITY_PROBE_TIMEOUT_MS = 12000;
+-
+-/**
+- * 分片解析的独立预算。
+- * 走这条路径意味着 m3u8 已经拿到了，此时源本身是好的；若分片下载慢而耗尽总死线，
+- * 会把「已探到但没探出画质」误报成「探测失败」，所以单独限一笔更短的预算。
+- */
+-const SEGMENT_BUDGET_MS = 4000;
+-
+-/** 从 m3u8 文本解析最高档的短边高度；非 master playlist（无 STREAM-INF）返回 undefined */
+-export function parseBestHeight(text: string): number | undefined {
+-  if (!text.includes('#EXT-X-STREAM-INF')) return undefined;
+-  let best: number | undefined;
+-  let pending: { bandwidth: number; height?: number } | undefined;
+-  for (const raw of text.split('\n')) {
+-    const line = raw.trim();
+-    if (line.startsWith('#EXT-X-STREAM-INF')) {
+-      const bandwidth = parseInt(line.match(/BANDWIDTH=(\d+)/)?.[1] || '0', 10);
+-      const resolution = line.match(/RESOLUTION=(\d+)x(\d+)/);
+-      // 取短边而非第二个数字：档位本就按短边定义（720P = 1280×720 的 720），
+-      // 采集站常把宽高写反（如把 1280×720 写成 720x1280），按 height 取会得到 1280 → 标成 2K
+-      pending = {
+-        bandwidth,
+-        height: resolution
+-          ? Math.min(parseInt(resolution[1], 10), parseInt(resolution[2], 10))
+-          : undefined,
+-      };
+-      continue;
+-    }
+-    if (!line || line.startsWith('#') || !pending) continue;
+-    // 只有 BANDWIDTH 的源站按常见转码参数反推高度，与播放器的档位命名口径一致
+-    const height = pending.height ?? (pending.bandwidth > 0 ? inferHeightFromBitrate(pending.bandwidth) : undefined);
+-    if (height && (best === undefined || height > best)) best = height;
+-    pending = undefined;
+-  }
+-  return best;
+-}
+-
+-/** 媒体列表里解析分片所需的片段信息 */
+-export interface MediaPlaylistInfo {
+-  initUri?: string;
+-  firstSegment?: string;
+-  keyMethod?: string;
+-  keyUri?: string;
+-  keyIv?: Uint8Array;
+-  mediaSequence: number;
+-}
+-
+-function hexToBytes(hex: string): Uint8Array | undefined {
+-  if (hex.length % 2 !== 0) return undefined;
+-  const out = new Uint8Array(hex.length / 2);
+-  for (let i = 0; i < out.length; i++) {
+-    const value = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+-    if (Number.isNaN(value)) return undefined;
+-    out[i] = value;
+-  }
+-  return out;
+-}
+-
+-/** 解析媒体列表：init segment、第一个分片、加密方式与 IV */
+-export function parseMediaPlaylist(text: string): MediaPlaylistInfo {
+-  const info: MediaPlaylistInfo = { mediaSequence: 0 };
+-  for (const raw of text.split('\n')) {
+-    const line = raw.trim();
+-    if (!line) continue;
+-    if (line.startsWith('#EXT-X-MAP:')) {
+-      info.initUri = line.match(/URI="([^"]+)"/)?.[1];
+-      continue;
+-    }
+-    if (line.startsWith('#EXT-X-KEY:')) {
+-      info.keyMethod = line.match(/METHOD=([^,]+)/)?.[1]?.trim();
+-      info.keyUri = line.match(/URI="([^"]+)"/)?.[1];
+-      const iv = line.match(/IV=0x([0-9a-fA-F]+)/)?.[1];
+-      info.keyIv = iv ? hexToBytes(iv) : undefined;
+-      continue;
+-    }
+-    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+-      const seq = parseInt(line.slice(line.indexOf(':') + 1).trim(), 10);
+-      info.mediaSequence = Number.isNaN(seq) ? 0 : seq;
+-      continue;
+-    }
+-    // 第一个非注释行即首个分片（可能是相对路径）
+-    if (!line.startsWith('#') && info.firstSegment === undefined) {
+-      info.firstSegment = line;
+-    }
+-  }
+-  return info;
+-}
+-
+-/** HLS 规定未显式给 IV 时用媒体序列号作大端 128 位 IV */
+-function defaultIv(sequence: number): Uint8Array {
+-  const iv = new Uint8Array(16);
+-  const seq = sequence >>> 0;
+-  iv[12] = (seq >>> 24) & 0xff;
+-  iv[13] = (seq >>> 16) & 0xff;
+-  iv[14] = (seq >>> 8) & 0xff;
+-  iv[15] = seq & 0xff;
+-  return iv;
+-}
+-
+-/** 只读取响应体前 maxBytes 字节：分片动辄几十 MB，全量拉取纯属浪费 */
+-async function readBytesPrefix(res: Response, maxBytes: number): Promise<Uint8Array> {
+-  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+-  const reader = res.body.getReader();
+-  const chunks: Uint8Array[] = [];
+-  let total = 0;
+-  try {
+-    while (total < maxBytes) {
+-      const { done, value } = await reader.read();
+-      if (done) break;
+-      chunks.push(value);
+-      total += value.byteLength;
+-    }
+-  } finally {
+-    // 提前放弃剩余 body：不 cancel 会让连接挂着等上游写完
+-    reader.cancel().catch(() => {});
+-  }
+-  const out = new Uint8Array(total);
+-  let offset = 0;
+-  for (const chunk of chunks) {
+-    out.set(chunk, offset);
+-    offset += chunk.byteLength;
+-  }
+-  return out;
+-}
+-
+-/** 只读取响应体前 maxBytes 字符（m3u8 用） */
+-async function readTextPrefix(res: Response, maxBytes: number): Promise<string> {
+-  if (!res.body) return res.text();
+-  const reader = res.body.getReader();
+-  const decoder = new TextDecoder();
+-  let text = '';
+-  let total = 0;
+-  try {
+-    while (total < maxBytes) {
+-      const { done, value } = await reader.read();
+-      if (done) break;
+-      total += value.byteLength;
+-      text += decoder.decode(value, { stream: true });
+-    }
+-  } finally {
+-    reader.cancel().catch(() => {});
+-  }
+-  return text + decoder.decode();
+-}
+-
+-/** 源站根地址：探测时作为 Referer，绕过最常见的 Referer 防盗链 */
+-function originOf(url: string): string {
+-  try {
+-    return new URL(url).origin;
+-  } catch {
+-    return '';
+-  }
+-}
+-
+-/** 探测阶段的请求头：与播放时的表现尽量一致，避免被防盗链拦下 */
+-function probeHeaders(source: SourceConfig): Record<string, string> {
+-  return {
+-    'User-Agent': cmsRequestHeaders()['User-Agent'],
+-    Referer: `${originOf(source.url)}/`,
+-    Accept: '*/*',
+-  };
+-}
+-
+-function resolveUrl(base: string, ref: string): string | undefined {
+-  try {
+-    return new URL(ref, base).toString();
+-  } catch {
+-    return undefined;
+-  }
+-}
+-
+-/** 拉取一段字节前缀；SSRF 拦截或请求失败都返回 undefined */
+-async function fetchBytesPrefix(
+-  url: string,
+-  maxBytes: number,
+-  source: SourceConfig,
+-  signal: AbortSignal
+-): Promise<Uint8Array | undefined> {
+-  const verdict = await checkUpstreamAllowed(url);
+-  if (!verdict.ok) return undefined;
+-  const res = await fetchUpstream(url, {
+-    timeoutMs: 6000,
+-    headers: probeHeaders(source),
+-    signal,
+-  });
+-  if (!res.ok) return undefined;
+-  return readBytesPrefix(res, maxBytes);
+-}
+-
+-/**
+- * 从分片本身解析分辨率（单码率源的兜底路径）。
+- * 返回 undefined 表示仍测不出——前端显示「未知」，待播放后由实测补上。
+- */
+-async function probeSegmentResolution(
+-  text: string,
+-  playlistUrl: string,
+-  source: SourceConfig,
+-  signal: AbortSignal
+-): Promise<number | undefined> {
+-  const list = parseMediaPlaylist(text);
+-  if (!list.firstSegment) return undefined;
+-
+-  // fMP4：moov 在 init segment 里，比媒体分片小得多且一定含分辨率，优先走这条
+-  if (list.initUri) {
+-    const initUrl = resolveUrl(playlistUrl, list.initUri);
+-    if (initUrl) {
+-      const buf = await fetchBytesPrefix(initUrl, INIT_PREFIX_BYTES, source, signal);
+-      const found = buf ? parseMp4VideoResolution(buf) : undefined;
+-      if (found) return found.height;
+-    }
+-  }
+-
+-  const segmentUrl = resolveUrl(playlistUrl, list.firstSegment);
+-  if (!segmentUrl) return undefined;
+-  let buf = await fetchBytesPrefix(segmentUrl, SEGMENT_PREFIX_BYTES, source, signal);
+-  if (!buf || buf.length === 0) return undefined;
+-
+-  if (list.keyMethod && list.keyMethod !== 'NONE') {
+-    // SAMPLE-AES 是按采样加密的，服务端拿不到分片级的解密上下文，直接放弃
+-    if (list.keyMethod !== 'AES-128' || !list.keyUri) return undefined;
+-    const keyUrl = resolveUrl(playlistUrl, list.keyUri);
+-    if (!keyUrl) return undefined;
+-    const key = await fetchBytesPrefix(keyUrl, 32, source, signal);
+-    if (!key || key.length < 16) return undefined;
+-    buf = decryptAes128CbcPrefix(buf, key, list.keyIv ?? defaultIv(list.mediaSequence));
+-  }
+-
+-  // 按内容判断容器比按扩展名可靠：不少源的分片没有扩展名
+-  if (looksLikeMp4(buf)) return parseMp4VideoResolution(buf)?.height;
+-  return parseTsVideoResolution(buf)?.height;
+-}
+-
+-/** 取影片的播放地址列表（与 /api/detail 同逻辑：列表接口优先，拿不到再爬详情页） */
+-async function fetchEpisodes(source: SourceConfig, id: string, signal: AbortSignal): Promise<string[]> {
+-  const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
+-  const res = await fetchUpstream(api, { timeoutMs: 6000, headers: cmsRequestHeaders(), signal });
+-  if (res.ok) {
+-    try {
+-      const detail = parseDetail(parseCmsJson(await res.text()), source);
+-      if (detail.episodes.length > 0) return detail.episodes;
+-    } catch {
+-      // 列表接口无内容 → 继续尝试详情页
+-    }
+-  }
+-
+-  // detail 缺失时用接口地址的 origin 推导详情页根地址（与 /api/detail 的推导口径一致）
+-  const detailRoot = (source.detail || originOf(source.url)).replace(/\/+$/, '');
+-  if (!/^https?:\/\//.test(detailRoot)) return [];
+-  const verdict = await checkUpstreamAllowed(detailRoot);
+-  if (!verdict.ok) return [];
+-  const detailRes = await fetchUpstream(`${detailRoot}/index.php/vod/detail/id/${id}.html`, {
+-    timeoutMs: 6000,
+-    headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
+-    signal,
+-  });
+-  if (!detailRes.ok) return [];
+-  return parseDetailPageHtml(await detailRes.text(), source).episodes;
+-}
+-
+-/**
+- * 探测顺序：中间集优先，探不出再退到最后一集。
+- *
+- * 取中间集是因为部分源第一集是预告/广告片；但采集站常有个别集的分片缺失、加密或换过编码，
+- * 中间集恰好命中这种集，整部剧就一直是「未知」——用户不点进播放器的话没有实测回填的机会，
+- * 一次探不出等于永久未知，所以电视剧（多集）补一次最后一集。
+- * 单集影片（电影）无集可换，直接返回唯一那一集。
+- */
+-export function probeEpisodeOrder(episodes: string[]): string[] {
+-  if (episodes.length < 2) return episodes.slice(0, 1);
+-  const mid = episodes[Math.floor(episodes.length / 2)] ?? episodes[0];
+-  const last = episodes[episodes.length - 1];
+-  return mid === last ? [mid] : [mid, last];
+-}
+-
+-/** 探测单集地址：m3u8 走清单 → 分片两级，mp4 直链直接读 moov */
+-async function probeEpisode(
+-  target: string,
+-  source: SourceConfig,
+-  merged: AbortSignal,
+-  signal?: AbortSignal
+-): Promise<{ height?: number; error?: string }> {
+-  // 末尾允许 ?query / #fragment：不少源在 .m3u8 后挂鉴权参数或分片锚点
+-  const isM3u8 = /\.m3u8([?#]|$)/i.test(target);
+-
+-  if (!isM3u8) {
+-    // mp4 直链：moov 里有分辨率。未 faststart 的文件 moov 在尾部，前缀拿不到 → 仍未知
+-    if (!/\.mp4([?#]|$)/i.test(target)) return {};
+-    const buf = await fetchBytesPrefix(target, SEGMENT_PREFIX_BYTES, source, merged);
+-    return { height: buf ? parseMp4VideoResolution(buf)?.height : undefined };
+-  }
+-
+-  const res = await fetchUpstream(target, {
+-    timeoutMs: 6000,
+-    headers: probeHeaders(source),
+-    signal: merged,
+-  });
+-  if (!res.ok) return { error: `HTTP ${res.status}` };
+-  const text = await readTextPrefix(res, M3U8_MAX_BYTES);
+-
+-  const height = parseBestHeight(text);
+-  if (height !== undefined) return { height };
+-
+-  // 单码率媒体列表：m3u8 里没有档位信息，下沉到分片挖分辨率
+-  return { height: await withSegmentBudget(target, text, source, merged, signal) };
+-}
+-
+-/**
+- * 探测单条「源 + 影片」的画质。
+- * 返回的 height 为 undefined 表示「测不出」（单码率 / 直链 / 被拒），而非请求失败——
+- * 失败时带 error，前端据此区分「未知」与「探测失败」两种状态。
+- */
+-export async function probeQuality(item: QualityProbeItem, signal?: AbortSignal): Promise<QualityProbeResult> {
+-  const { source, id } = item;
+-  const base: QualityProbeResult = { sourceKey: source.key, vodId: id };
+-
+-  if (!/^https?:\/\//.test(source.url || '') || !/^[\w-]+$/.test(id)) {
+-    return { ...base, error: '无效的源或影片 ID' };
+-  }
+-  const verdict = await checkUpstreamAllowed(source.url);
+-  if (!verdict.ok) return { ...base, error: verdict.reason };
+-
+-  const controller = new AbortController();
+-  const timer = setTimeout(() => controller.abort(new DOMException('画质探测超时', 'TimeoutError')), QUALITY_PROBE_TIMEOUT_MS);
+-  // 客户端断开（关闭面板/切页）与单条死线合并为一个 signal
+-  const signals = signal ? [signal, controller.signal] : [controller.signal];
+-  const merged = AbortSignal.any(signals);
+-
+-  try {
+-    const episodes = await fetchEpisodes(source, id, merged);
+-    if (episodes.length === 0) return { ...base, error: '未找到播放资源' };
+-
+-    const startedAt = Date.now();
+-    let lastError: string | undefined;
+-    for (const target of probeEpisodeOrder(episodes)) {
+-      const r = await probeEpisode(target, source, merged, signal);
+-      if (r.height !== undefined) return { ...base, height: r.height };
+-      if (r.error) lastError = r.error;
+-      // 源站级拒绝（401/403）换集也不会变，不必再耗一轮超时
+-      if (lastError && /^HTTP (401|403)$/.test(lastError)) break;
+-      // 慢源换集重试会把 8s 总死线打穿，反而把「未知」变成「探测失败」：时间过半就不再换集
+-      if (Date.now() - startedAt > QUALITY_PROBE_TIMEOUT_MS / 2) break;
+-    }
+-    return lastError ? { ...base, error: lastError } : base;
+-  } catch (err) {
+-    // 客户端主动中止：不算失败，也不该污染缓存
+-    if (signal?.aborted) throw err;
+-    return { ...base, error: err instanceof Error ? err.message : '探测失败' };
+-  } finally {
+-    clearTimeout(timer);
+-  }
+-}
+-
+-/**
+- * 分片解析阶段的独立预算。
+- * 走到这里说明 m3u8 已经拿到、源是通的，所以这一阶段的失败只当作「没探出画质」，
+- * 不能升级成探测失败——否则前端会把一个好源标成「未探到」。
+- */
+-async function withSegmentBudget(
+-  playlistUrl: string,
+-  text: string,
+-  source: SourceConfig,
+-  merged: AbortSignal,
+-  clientSignal?: AbortSignal
+-): Promise<number | undefined> {
+-  const controller = new AbortController();
+-  const timer = setTimeout(() => controller.abort(new DOMException('分片解析超时', 'TimeoutError')), SEGMENT_BUDGET_MS);
+-  try {
+-    return await probeSegmentResolution(text, playlistUrl, source, AbortSignal.any([merged, controller.signal]));
+-  } catch {
+-    if (clientSignal?.aborted) throw new DOMException('已取消', 'AbortError');
+-    return undefined;
+-  } finally {
+-    clearTimeout(timer);
+-  }
+-}
++import {
++  decryptAes128CbcPrefix,
++  looksLikeMp4,
++  parseMp4VideoResolution,
++  parseTsVideoResolution,
++} from './codec-parse';
++import { cmsRequestHeaders, parseCmsJson, parseDetail, parseDetailPageHtml } from './cms-parser';
++import { fetchUpstream, fetchUpstreamWithMeta } from './fetch-utils';
++import { inferHeightFromBitrate } from './quality';
++import { checkUpstreamAllowed } from './ssrf';
++import type { QualityProbeItem, QualityProbeResult, SourceConfig } from './types';
++
++/**
++ * 服务端画质探测。
++ *
++ * 画质不在 CMS 搜索接口里，只写在 m3u8 内部（#EXT-X-STREAM-INF 的 RESOLUTION），
++ * 所以「搜索阶段就知道哪个源是 1080P」只能靠真实拉取一次播放列表。
++ *
++ * 两级策略：
++ * 1. 多码率源：master playlist 里就有各档位分辨率，解析文本即可（最快）；
++ * 2. 单码率源（大量采集站如此）：m3u8 里什么都没有，下沉到分片本身，
++ *    从 H.264 的 SPS / MP4 的 VisualSampleEntry 里把分辨率挖出来。
++ *
++ * 剩下的盲区只有两种，前端按「未知」而非「标清」展示：
++ * - HEVC/H.265 的 TS 分片（SPS 跳过逻辑复杂，暂无可靠实现）；
++ * - 有防盗链或要求特殊鉴权的源：请求被拒。
++ */
++
++/** m3u8 读取上限：master playlist 通常 < 1KB，媒体列表可能几百 KB，只读够解析的头部 */
++const M3U8_MAX_BYTES = 64 * 1024;
++
++/** 分片前缀：SPS / moov 必然在开头，96KB 足够，不必为几十 MB 的分片买单 */
++const SEGMENT_PREFIX_BYTES = 96 * 1024;
++
++/** fMP4 的 init segment 很小，moov 就在里面 */
++const INIT_PREFIX_BYTES = 64 * 1024;
++
++/**
++ * 单条探测总死线。
++ * 一次探测要串行走 3~5 跳（列表接口 → m3u8 → init/分片 → 可能还有 AES key），
++ * 机房到国内源站的 RTT 远高于本地开发：8s 在线上经常只够握两次手，
++ * 于是可用源被误判成「未测到」。放宽到 12s，单跳仍各自受 6s 限制。
++ */
++export const QUALITY_PROBE_TIMEOUT_MS = 12000;
++
++/**
++ * 分片解析的独立预算。
++ * 走这条路径意味着 m3u8 已经拿到了，此时源本身是好的；若分片下载慢而耗尽总死线，
++ * 会把「已探到但没探出画质」误报成「探测失败」，所以单独限一笔更短的预算。
++ */
++const SEGMENT_BUDGET_MS = 4000;
++
++/** 从 m3u8 文本解析最高档的短边高度；非 master playlist（无 STREAM-INF）返回 undefined */
++export function parseBestHeight(text: string): number | undefined {
++  if (!text.includes('#EXT-X-STREAM-INF')) return undefined;
++  let best: number | undefined;
++  let pending: { bandwidth: number; height?: number } | undefined;
++  for (const raw of text.split('\n')) {
++    const line = raw.trim();
++    if (line.startsWith('#EXT-X-STREAM-INF')) {
++      const bandwidth = parseInt(line.match(/BANDWIDTH=(\d+)/)?.[1] || '0', 10);
++      const resolution = line.match(/RESOLUTION=(\d+)x(\d+)/);
++      // 取短边而非第二个数字：档位本就按短边定义（720P = 1280×720 的 720），
++      // 采集站常把宽高写反（如把 1280×720 写成 720x1280），按 height 取会得到 1280 → 标成 2K
++      pending = {
++        bandwidth,
++        height: resolution
++          ? Math.min(parseInt(resolution[1], 10), parseInt(resolution[2], 10))
++          : undefined,
++      };
++      continue;
++    }
++    if (!line || line.startsWith('#') || !pending) continue;
++    // 只有 BANDWIDTH 的源站按常见转码参数反推高度，与播放器的档位命名口径一致
++    const height = pending.height ?? (pending.bandwidth > 0 ? inferHeightFromBitrate(pending.bandwidth) : undefined);
++    if (height && (best === undefined || height > best)) best = height;
++    pending = undefined;
++  }
++  return best;
++}
++
++/** 媒体列表里解析分片所需的片段信息 */
++export interface MediaPlaylistInfo {
++  initUri?: string;
++  firstSegment?: string;
++  keyMethod?: string;
++  keyUri?: string;
++  keyIv?: Uint8Array;
++  mediaSequence: number;
++}
++
++function hexToBytes(hex: string): Uint8Array | undefined {
++  if (hex.length % 2 !== 0) return undefined;
++  const out = new Uint8Array(hex.length / 2);
++  for (let i = 0; i < out.length; i++) {
++    const value = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
++    if (Number.isNaN(value)) return undefined;
++    out[i] = value;
++  }
++  return out;
++}
++
++/** 解析媒体列表：init segment、第一个分片、加密方式与 IV */
++export function parseMediaPlaylist(text: string): MediaPlaylistInfo {
++  const info: MediaPlaylistInfo = { mediaSequence: 0 };
++  for (const raw of text.split('\n')) {
++    const line = raw.trim();
++    if (!line) continue;
++    if (line.startsWith('#EXT-X-MAP:')) {
++      info.initUri = line.match(/URI="([^"]+)"/)?.[1];
++      continue;
++    }
++    if (line.startsWith('#EXT-X-KEY:')) {
++      info.keyMethod = line.match(/METHOD=([^,]+)/)?.[1]?.trim();
++      info.keyUri = line.match(/URI="([^"]+)"/)?.[1];
++      const iv = line.match(/IV=0x([0-9a-fA-F]+)/)?.[1];
++      info.keyIv = iv ? hexToBytes(iv) : undefined;
++      continue;
++    }
++    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
++      const seq = parseInt(line.slice(line.indexOf(':') + 1).trim(), 10);
++      info.mediaSequence = Number.isNaN(seq) ? 0 : seq;
++      continue;
++    }
++    // 第一个非注释行即首个分片（可能是相对路径），找到后立即停止，防止后续分片的 EXT-X-KEY 覆盖首个分片密钥
++    if (!line.startsWith('#') && info.firstSegment === undefined) {
++      info.firstSegment = line;
++      break;
++    }
++  }
++  return info;
++}
++
++/** HLS 规定未显式给 IV 时用媒体序列号作大端 128 位 IV */
++function defaultIv(sequence: number): Uint8Array {
++  const iv = new Uint8Array(16);
++  const seq = sequence >>> 0;
++  iv[12] = (seq >>> 24) & 0xff;
++  iv[13] = (seq >>> 16) & 0xff;
++  iv[14] = (seq >>> 8) & 0xff;
++  iv[15] = seq & 0xff;
++  return iv;
++}
++
++/** 只读取响应体前 maxBytes 字节：分片动辄几十 MB，全量拉取纯属浪费 */
++async function readBytesPrefix(res: Response, maxBytes: number): Promise<Uint8Array> {
++  if (!res.body) return new Uint8Array(await res.arrayBuffer());
++  const reader = res.body.getReader();
++  const chunks: Uint8Array[] = [];
++  let total = 0;
++  try {
++    while (total < maxBytes) {
++      const { done, value } = await reader.read();
++      if (done) break;
++      chunks.push(value);
++      total += value.byteLength;
++    }
++  } finally {
++    // 提前放弃剩余 body：不 cancel 会让连接挂着等上游写完
++    reader.cancel().catch(() => {});
++  }
++  const out = new Uint8Array(total);
++  let offset = 0;
++  for (const chunk of chunks) {
++    out.set(chunk, offset);
++    offset += chunk.byteLength;
++  }
++  return out;
++}
++
++/** 只读取响应体前 maxBytes 字符（m3u8 用） */
++async function readTextPrefix(res: Response, maxBytes: number): Promise<string> {
++  if (!res.body) return res.text();
 +  const reader = res.body.getReader();
 +  const decoder = new TextDecoder();
++  let text = '';
 +  let total = 0;
-+  let out = '';
 +  try {
-+    for (;;) {
++    while (total < maxBytes) {
 +      const { done, value } = await reader.read();
 +      if (done) break;
 +      total += value.byteLength;
-+      if (total > maxBytes) {
-+        await reader.cancel().catch(() => {});
-+        throw new Error(`上游响应超过大小限制（>${Math.round(maxBytes / 1024)}KB）`);
-+      }
-+      out += decoder.decode(value, { stream: true });
++      text += decoder.decode(value, { stream: true });
 +    }
-+    out += decoder.decode();
-+    return out;
-+  } catch (err) {
-+    await reader.cancel().catch(() => {});
-+    throw err;
++  } finally {
++    reader.cancel().catch(() => {});
 +  }
++  return text + decoder.decode();
 +}
 +
- /** 内存 TTL 缓存（豆瓣推荐等热点数据） */
- const cache = new Map<string, { value: unknown; expiresAt: number }>();
- 
-diff --git a/src/lib/m3u8-downloader.test.ts b/src/lib/m3u8-downloader.test.ts
-index caf0f27..64ee6f1 100644
---- a/src/lib/m3u8-downloader.test.ts
-+++ b/src/lib/m3u8-downloader.test.ts
-@@ -1,4 +1,5 @@
- import { afterEach, describe, expect, it, vi } from 'vitest';
-+import { PROXY_BASE } from './m3u8';
- import { decryptSegment, PauseResumeController, runDownloadJob, type DownloadJobOptions, type DownloadProgress } from './m3u8-downloader';
- import { parseM3u8Playlist } from './m3u8-parse';
- 
-@@ -280,14 +281,14 @@ describe('runDownloadJob · 源站缺片与存储错误', () => {
-       vi.fn(async (input: RequestInfo | URL) => {
-         const url = String(input);
-         calls.push(url);
--        if (url.startsWith('/api/proxy?')) return new Response(PLAYLIST, { status: 200 });
-+        if (url.startsWith(PROXY_BASE)) return new Response(PLAYLIST, { status: 200 });
-         return new Response(new Uint8Array([0x47]), { status: 200 });
-       })
-     );
- 
-     await runDownloadJob(jobOptions({ proxy: true }));
- 
--    expect(calls[0]).toBe(`/api/proxy?url=${encodeURIComponent('https://cdn.example.com/index.m3u8')}`);
-+    expect(calls[0]).toBe(`${PROXY_BASE}${encodeURIComponent('https://cdn.example.com/index.m3u8')}`);
-     expect(calls).not.toContain('https://cdn.example.com/index.m3u8');
-   });
- 
-diff --git a/src/lib/m3u8-downloader.ts b/src/lib/m3u8-downloader.ts
-index 73406bc..dfa2c92 100644
---- a/src/lib/m3u8-downloader.ts
-+++ b/src/lib/m3u8-downloader.ts
-@@ -253,6 +253,9 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
-   // 组合后，用户取消（外部 abort）的语义保持不变。
-   const hardStop = new AbortController();
-   const jobSignal = AbortSignal.any([signal, hardStop.signal]);
-+  // 外部或内部中止时唤醒可能阻塞在 pause.waitIfPaused() 的 worker，防止取消卡死
-+  const onJobAbort = () => pause.destroy();
-+  jobSignal.addEventListener('abort', onJobAbort, { once: true });
- 
-   const report = (current: number, total: number, status: DownloadProgress['status'], message?: string) => {
-     onProgress({
-@@ -271,14 +274,20 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
-   const playlistUrl = opts.proxy && !isProxiedUri(url) ? `${PROXY_BASE}${encodeURIComponent(url)}` : url;
-   let parsed: ParsedPlaylist;
-   let lastErr: unknown;
--  for (let attempt = 0; attempt < 2; attempt++) {
--    try {
--      parsed = await parseM3u8Playlist(playlistUrl, 0, undefined, { stripLeadAd: true });
--      lastErr = undefined;
--      break;
--    } catch (err) {
--      lastErr = err;
++/** 源站根地址：探测时作为 Referer，绕过最常见的 Referer 防盗链 */
++function originOf(url: string): string {
 +  try {
-+    for (let attempt = 0; attempt < 2; attempt++) {
-+      if (jobSignal.aborted) return;
-+      try {
-+        parsed = await parseM3u8Playlist(playlistUrl, 0, undefined, { stripLeadAd: true, signal: jobSignal });
-+        lastErr = undefined;
-+        break;
-+      } catch (err) {
-+        lastErr = err;
-+        if (jobSignal.aborted) return;
-+      }
-     }
-+  } catch (err) {
-+    lastErr = err;
-   }
-   if (lastErr || !parsed!) {
-     throw new Error(describeParseFailure(url, lastErr));
-diff --git a/src/lib/m3u8-parse.ts b/src/lib/m3u8-parse.ts
-index ff078a5..c64ec86 100644
---- a/src/lib/m3u8-parse.ts
-+++ b/src/lib/m3u8-parse.ts
-@@ -100,6 +100,8 @@ function parseAesConf(line: string): AesConf | undefined {
- export interface ParseOptions {
-   /** 剔除广告段（URL 特征的中插段 + 片头无特征插入段）；缺省 true */
-   stripLeadAd?: boolean;
-+  /** 可选外部中止信号（下载取消 / 预取停止） */
-+  signal?: AbortSignal;
- }
- 
- /** 解析播放列表：master 递归选档，media 输出分片清单。fetch 失败 / 超限直接抛错由调用方降级 */
-@@ -114,7 +116,9 @@ export async function parseM3u8Playlist(
-   // 否则 new URL(相对分片, 相对基址) 抛错，segments[].url 就停留在相对形式，
-   // 与 hls.js 按绝对清单地址解析出的同一个分片不再是同一个缓存 key
-   const base = makeAbsolute(url, documentBaseURI());
--  const res = await fetch(base, { headers: { Accept: '*/*' } });
-+  const timeoutSignal = AbortSignal.timeout(15000);
-+  const fetchSignal = opts?.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
-+  const res = await fetch(base, { headers: { Accept: '*/*' }, signal: fetchSignal });
-   if (!res.ok) throw new Error(`m3u8 拉取失败：HTTP ${res.status}`);
-   // 剔除片头广告段要在统计时长/分片之前做，下载产物才不会带上广告
-   const text = opts?.stripLeadAd === false ? await res.text() : stripAdGroups(await res.text());
-diff --git a/src/lib/m3u8.test.ts b/src/lib/m3u8.test.ts
-index 09e65aa..2ac99d6 100644
---- a/src/lib/m3u8.test.ts
-+++ b/src/lib/m3u8.test.ts
-@@ -1,6 +1,6 @@
- import { describe, expect, it, vi } from 'vitest';
- import { parseM3u8Playlist } from './m3u8-parse';
--import { isProxiedUri, rewriteM3u8, stripAdGroups, stripLeadAdGroup } from './m3u8';
-+import { isProxiedUri, PROXY_BASE, rewriteM3u8, stripAdGroups, stripLeadAdGroup } from './m3u8';
- 
- const BASE = 'https://cdn.example.com/live/index.m3u8';
- 
-@@ -19,11 +19,11 @@ describe('rewriteM3u8', () => {
- 
-     const out = rewriteM3u8(input, BASE);
- 
--    expect(out).toContain('/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/live/720p.m3u8'));
--    expect(out).toContain('/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/key.bin'));
--    expect(out).toContain('/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/live/init.mp4'));
--    expect(out).toContain('/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/relative/seg1.ts'));
--    expect(out).toContain('/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/live/seg2.ts'));
-+    expect(out).toContain(PROXY_BASE + encodeURIComponent('https://cdn.example.com/live/720p.m3u8'));
-+    expect(out).toContain(PROXY_BASE + encodeURIComponent('https://cdn.example.com/key.bin'));
-+    expect(out).toContain(PROXY_BASE + encodeURIComponent('https://cdn.example.com/live/init.mp4'));
-+    expect(out).toContain(PROXY_BASE + encodeURIComponent('https://cdn.example.com/relative/seg1.ts'));
-+    expect(out).toContain(PROXY_BASE + encodeURIComponent('https://cdn.example.com/live/seg2.ts'));
-     // 非地址行保持不变
-     expect(out).toContain('#EXTM3U');
-     expect(out).toContain('#EXT-X-ENDLIST');
-@@ -41,9 +41,9 @@ describe('rewriteM3u8', () => {
- 
-     const out = rewriteM3u8(input, BASE);
- 
--    expect(out).toContain('URI="/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/live/audio/en.m3u8') + '"');
--    expect(out).toContain('URI="/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/subs/zh.m3u8') + '"');
--    expect(out).toContain('URI="/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/live/iframe.m3u8') + '"');
-+    expect(out).toContain(`URI="${PROXY_BASE}` + encodeURIComponent('https://cdn.example.com/live/audio/en.m3u8') + '"');
-+    expect(out).toContain(`URI="${PROXY_BASE}` + encodeURIComponent('https://cdn.example.com/subs/zh.m3u8') + '"');
-+    expect(out).toContain(`URI="${PROXY_BASE}` + encodeURIComponent('https://cdn.example.com/live/iframe.m3u8') + '"');
-     expect(out).toContain('GROUP-ID="aud",NAME="English",DEFAULT=YES,');
-   });
- 
-diff --git a/src/lib/m3u8.ts b/src/lib/m3u8.ts
-index 35d3cce..044555f 100644
---- a/src/lib/m3u8.ts
-+++ b/src/lib/m3u8.ts
-@@ -6,14 +6,48 @@
-  * 从根本上修复旧版「重写分片丢失鉴权参数导致 401」的问题。
-  */
- 
-+import { withBasePath } from './base-path';
-+
- /** 点播代理地址（查询串形式，路径形式会被 EdgeOne 等网关的 URL 归一化破坏，见 proxy-handlers.ts） */
--export const PROXY_BASE = '/api/proxy?url=';
-+export const PROXY_BASE = withBasePath('/api/proxy?url=');
- /** 直播流代理地址（查询串形式） */
--export const LIVE_STREAM_BASE = '/api/live/stream?url=';
-+export const LIVE_STREAM_BASE = withBasePath('/api/live/stream?url=');
-+
-+const PROXY_PREFIX = withBasePath('/api/proxy');
-+const LIVE_STREAM_PREFIX = withBasePath('/api/live/stream');
-+
-+function matchesPrefixBoundary(value: string, prefix: string): boolean {
-+  return value === prefix || value.startsWith(`${prefix}?`) || value.startsWith(`${prefix}/`);
++    return new URL(url).origin;
++  } catch {
++    return '';
++  }
 +}
- 
- /** URI 已是本站代理地址（新旧两种形式：/api/proxy/…、/api/proxy?url=…、/api/live/stream/…、/api/live/stream?url=…）时不再二次改写 */
- export function isProxiedUri(uri: string): boolean {
--  return uri.startsWith('/api/proxy') || uri.startsWith('/api/live/stream');
-+  if (
-+    matchesPrefixBoundary(uri, PROXY_PREFIX) ||
-+    matchesPrefixBoundary(uri, LIVE_STREAM_PREFIX) ||
-+    matchesPrefixBoundary(uri, '/api/proxy') ||
-+    matchesPrefixBoundary(uri, '/api/live/stream')
-+  ) {
-+    return true;
++
++/** 探测阶段的请求头：与播放时的表现尽量一致，避免被防盗链拦下 */
++function probeHeaders(source: SourceConfig): Record<string, string> {
++  return {
++    'User-Agent': cmsRequestHeaders()['User-Agent'],
++    Referer: `${originOf(source.url)}/`,
++    Accept: '*/*',
++  };
++}
++
++function resolveUrl(base: string, ref: string): string | undefined {
++  try {
++    return new URL(ref, base).toString();
++  } catch {
++    return undefined;
 +  }
-+  if (/^https?:\/\//i.test(uri)) {
-+    try {
-+      const parsed = new URL(uri);
-+      const p = parsed.pathname;
-+      if (typeof window !== 'undefined' && parsed.origin !== window.location.origin) {
-+        return false;
-+      }
-+      return (
-+        matchesPrefixBoundary(p, PROXY_PREFIX) ||
-+        matchesPrefixBoundary(p, LIVE_STREAM_PREFIX) ||
-+        matchesPrefixBoundary(p, '/api/proxy') ||
-+        matchesPrefixBoundary(p, '/api/live/stream')
-+      );
-+    } catch {
-+      return false;
-+    }
-+  }
-+  return false;
- }
- 
- /**
-@@ -143,11 +177,30 @@ export function stripLeadAdGroup(m3u8Content: string): string {
-   });
-   const out: string[] = [];
-   let seenSegment = false;
-+  let updatedSeq = false;
-   for (const l of kept) {
-     if (!seenSegment && isDisc(l)) continue;
-+    const seqMatch = !updatedSeq ? l.trim().match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/) : null;
-+    if (seqMatch) {
-+      const nextSeq = parseInt(seqMatch[1], 10) + count;
-+      out.push(`#EXT-X-MEDIA-SEQUENCE:${nextSeq}`);
-+      updatedSeq = true;
-+      continue;
-+    }
-     if (isSegment(l)) seenSegment = true;
-     out.push(l);
-   }
-+  if (!updatedSeq) {
-+    // 若清单包含无显式 IV 的 AES-128 密钥，剔除片头分片必须补写 MEDIA-SEQUENCE 以免解密 IV 错位
-+    const hasImplicitIvAes = kept.some((l) => {
-+      const t = l.trim();
-+      return t.startsWith('#EXT-X-KEY') && /METHOD=AES-128/i.test(t) && !/\bIV=/i.test(t);
-+    });
-+    if (hasImplicitIvAes) {
-+      const headerIdx = out.findIndex((l) => l.trim() === '#EXTM3U');
-+      out.splice(headerIdx >= 0 ? headerIdx + 1 : 0, 0, `#EXT-X-MEDIA-SEQUENCE:${count}`);
-+    }
-+  }
-   return out.join('\n');
- }
- 
-@@ -299,14 +352,26 @@ function stripLeadingDisc(content: string): string {
-   return kept.length === lines.length ? content : kept.join('\n');
- }
- 
-+/** 判断清单是否存在未指定显式 IV 的 AES-128 加密段（依赖连续媒体序号作 IV） */
-+function hasImplicitIvAes128(m3u8Content: string): boolean {
-+  return m3u8Content.split('\n').some((l) => {
-+    const t = l.trim();
-+    return t.startsWith('#EXT-X-KEY') && /METHOD=AES-128/i.test(t) && !/\bIV=/i.test(t);
++}
++
++/** 拉取一段字节前缀；SSRF 拦截或请求失败都返回 undefined */
++async function fetchBytesPrefix(
++  url: string,
++  maxBytes: number,
++  source: SourceConfig,
++  signal: AbortSignal
++): Promise<Uint8Array | undefined> {
++  const verdict = await checkUpstreamAllowed(url);
++  if (!verdict.ok) return undefined;
++  const res = await fetchUpstream(url, {
++    timeoutMs: 6000,
++    headers: probeHeaders(source),
++    signal,
 +  });
++  if (!res.ok) return undefined;
++  return readBytesPrefix(res, maxBytes);
 +}
 +
- /**
-  * 广告过滤总入口（播放 loader 与下载解析共用），按可靠度依次：
-  * 1. URL 特征中插段（adjump 等，任意位置）；
-  * 2. 长正片段之间的超短插入段（纯时长型中插广告）；
-- * 3. 片头无特征插入段（dytt 式，位置+短小启发式）；
-+ * 3. 片头无特征插入段（dytt 式，位置+短小启发式，剔除后同步递增 MEDIA-SEQUENCE）；
-  * 最后统一清掉首分片前失去语义的 DISCONTINUITY。
-+ * 注：对于无显式 IV 的 AES-128 加密流，中插剔除无法靠单一 MEDIA-SEQUENCE 保序，仅执行安全的片头剔除。
-  */
- export function stripAdGroups(m3u8Content: string): string {
-   if (!m3u8Content) return '';
-+  if (hasImplicitIvAes128(m3u8Content)) {
-+    return stripLeadingDisc(stripLeadAdGroup(m3u8Content));
-+  }
-   return stripLeadingDisc(stripLeadAdGroup(stripInterstitialAdGroups(stripMarkedAdGroups(m3u8Content))));
- }
-diff --git a/src/lib/proxy-handlers.ts b/src/lib/proxy-handlers.ts
-index 4314c40..7bbb3cf 100644
---- a/src/lib/proxy-handlers.ts
-+++ b/src/lib/proxy-handlers.ts
-@@ -53,16 +53,16 @@ function isDoubanHost(host: string): boolean {
- }
- 
- /**
-- * 未登录即可代理的图片域白名单（精确后缀匹配，防 `evil-bgm.tv` 类绕过）：
-- * 豆瓣封面需要 Referer 伪装；热榜 cover_proxy 镜像与 Bangumi 封面
-- * 均为公开图片 CDN，无 Referer 校验，仅需防开放代理滥用。
-+ * 未登录即可代理的图片域白名单（精确后缀匹配，仅放行图片 CDN，防开放代理滥用）：
-+ * 豆瓣封面需要 Referer 伪装；热榜 cover_proxy 镜像与 Bangumi 图片 CDN
-+ * 均为公开图片域，且重定向后与响应 Content-Type 均会二次校验。
-  */
- function isAnonymousImageHost(host: string): boolean {
--  const h = host.toLowerCase();
-+  const h = host.toLowerCase().replace(/\.+$/, '');
-   return (
--    isDoubanHost(h) ||
-+    h === 'doubanio.com' || h.endsWith('.doubanio.com') ||
-     h === 'doubanio.viki.moe' || h.endsWith('.doubanio.viki.moe') ||
--    h === 'bgm.tv' || h.endsWith('.bgm.tv')
-+    h === 'lain.bgm.tv' || h === 'api.bgm.tv'
-   );
- }
- 
-@@ -83,12 +83,13 @@ export function decodePathTarget(encodedUrl: string): string {
- /**
-  * 通用流式代理（点播 / 图片）：
-  * - 已登录会话（httpOnly cookie）→ m3u8 重写后的分片同源请求自动携带，不再有旧版丢鉴权参数的问题；
-- * - 未登录仅放行图片目标（豆瓣封面等），且同样受 SSRF 防护约束；
-+ * - 未登录仅放行图片目标（豆瓣封面等），且同样受 SSRF 防护、跳转域复检与 image/* 响应头约束；
-  * - m3u8 文本重写为代理地址，分片/key/map 全部经本站转发，规避上游 CORS。
-  */
- export async function handleProxyRequest(req: Request, targetUrl: string): Promise<Response> {
-   const guarded = guardRequest(req);
--  if (guarded && !looksLikeImageUrl(targetUrl)) return guarded;
-+  const isAnonymous = Boolean(guarded);
-+  if (isAnonymous && !looksLikeImageUrl(targetUrl)) return guarded!;
- 
-   if (!isValidProxyUrl(targetUrl)) {
-     return new NextResponse('无效的 URL', { status: 400 });
-@@ -110,10 +111,13 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
-   let finalUrl = targetUrl;
-   let lastError: unknown = null;
-   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-+    if (req.signal.aborted) break;
-     try {
-+      const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS);
-+      const signal = AbortSignal.any([req.signal, timeoutSignal]);
-       const result = await fetchWithSafeRedirects(targetUrl, {
-         headers,
--        signal: AbortSignal.timeout(TIMEOUT_MS),
-+        signal,
-       });
-       response = result.res;
-       finalUrl = result.finalUrl;
-@@ -122,13 +126,14 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
-     } catch (err) {
-       lastError = err;
-       // 前置 DNS 预检已移除，这里把逐跳校验的拒绝恢复成原来的 403 语义；
--      // SSRF 拒绝不会因重试而改变，没必要浪费请求。
-+      // SSRF 拒绝或客户端中止不会因重试而改变，没必要浪费请求。
-       if (isSSRFRejection(err)) {
-         return new NextResponse(
-           err instanceof Error ? err.message : '不允许访问私有/保留网络地址',
-           { status: 403 }
-         );
-       }
-+      if (req.signal.aborted) break;
-     }
-   }
-   if (!response) {
-@@ -139,17 +144,38 @@ export async function handleProxyRequest(req: Request, targetUrl: string): Promi
-   }
- 
-   const contentType = response.headers.get('content-type') || '';
++/**
++ * 从分片本身解析分辨率（单码率源的兜底路径）。
++ * 返回 undefined 表示仍测不出——前端显示「未知」，待播放后由实测补上。
++ */
++async function probeSegmentResolution(
++  text: string,
++  playlistUrl: string,
++  source: SourceConfig,
++  signal: AbortSignal
++): Promise<number | undefined> {
++  const list = parseMediaPlaylist(text);
++  if (!list.firstSegment) return undefined;
 +
-+  // 未登录请求：复检重定向终点域名与响应 Content-Type，防止借白名单跳转代理任意内容
-+  if (isAnonymous) {
-+    if (!looksLikeImageUrl(finalUrl) || (response.ok && !contentType.toLowerCase().startsWith('image/'))) {
-+      await response.body?.cancel().catch(() => {});
-+      return new NextResponse('未登录仅允许代理白名单图片资源', { status: 403 });
++  // fMP4：moov 在 init segment 里，比媒体分片小得多且一定含分辨率，优先走这条
++  if (list.initUri) {
++    const initUrl = resolveUrl(playlistUrl, list.initUri);
++    if (initUrl) {
++      const buf = await fetchBytesPrefix(initUrl, INIT_PREFIX_BYTES, source, signal);
++      const found = buf ? parseMp4VideoResolution(buf) : undefined;
++      if (found) return found.height;
 +    }
 +  }
 +
-   const isM3u8 =
--    contentType.includes('mpegurl') || contentType.includes('x-mpegurl') ||
--    isM3u8TargetUrl(targetUrl);
-+    response.ok &&
-+    !isAnonymous &&
-+    (contentType.includes('mpegurl') || contentType.includes('x-mpegurl') ||
-+      isM3u8TargetUrl(targetUrl) || isM3u8TargetUrl(finalUrl));
- 
-   // m3u8 文本：重写为代理地址（以重定向后的最终 URL 为 base 解析相对地址）
-   if (isM3u8) {
-     const text = await response.text();
--    return new NextResponse(rewriteM3u8(text, finalUrl), {
-+    if (text.trimStart().startsWith('#EXTM3U')) {
-+      return new NextResponse(rewriteM3u8(text, finalUrl), {
-+        status: response.status,
-+        headers: {
-+          'Content-Type': 'application/vnd.apple.mpegurl',
-+          'Cache-Control': 'no-store',
-+          'Access-Control-Allow-Origin': '*',
-+        },
-+      });
++  const segmentUrl = resolveUrl(playlistUrl, list.firstSegment);
++  if (!segmentUrl) return undefined;
++  let buf = await fetchBytesPrefix(segmentUrl, SEGMENT_PREFIX_BYTES, source, signal);
++  if (!buf || buf.length === 0) return undefined;
++
++  if (list.keyMethod && list.keyMethod !== 'NONE') {
++    // SAMPLE-AES 是按采样加密的，服务端拿不到分片级的解密上下文，直接放弃
++    if (list.keyMethod !== 'AES-128' || !list.keyUri) return undefined;
++    const keyUrl = resolveUrl(playlistUrl, list.keyUri);
++    if (!keyUrl) return undefined;
++    const key = await fetchBytesPrefix(keyUrl, 32, source, signal);
++    if (!key || key.length < 16) return undefined;
++    buf = decryptAes128CbcPrefix(buf, key, list.keyIv ?? defaultIv(list.mediaSequence));
++  }
++
++  // 按内容判断容器比按扩展名可靠：不少源的分片没有扩展名
++  if (looksLikeMp4(buf)) return parseMp4VideoResolution(buf)?.height;
++  return parseTsVideoResolution(buf)?.height;
++}
++
++/** 取影片的播放地址列表（与 /api/detail 同逻辑：列表接口优先，拿不到再爬详情页） */
++async function fetchEpisodes(source: SourceConfig, id: string, signal: AbortSignal): Promise<string[]> {
++  const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
++  const res = await fetchUpstream(api, { timeoutMs: 6000, headers: cmsRequestHeaders(), signal });
++  if (res.ok) {
++    try {
++      const detail = parseDetail(parseCmsJson(await res.text()), source);
++      if (detail.episodes.length > 0) return detail.episodes;
++    } catch {
++      // 列表接口无内容 → 继续尝试详情页
 +    }
-+    return new NextResponse(text, {
-       status: response.status,
-       headers: {
--        'Content-Type': 'application/vnd.apple.mpegurl',
-+        'Content-Type': contentType || 'text/plain; charset=utf-8',
-         'Cache-Control': 'no-store',
-         'Access-Control-Allow-Origin': '*',
-       },
-@@ -216,16 +242,19 @@ export async function handleLiveStreamRequest(req: Request, targetUrl: string):
-     response = result.res;
-     finalUrl = result.finalUrl;
-   } catch (err) {
-+    if (isSSRFRejection(err)) {
-+      return jsonError(err instanceof Error ? err.message : '不允许访问私有/保留网络地址', 403);
-+    }
-     return jsonError(
-       `直播流连接失败: ${err instanceof Error ? err.message : '未知错误'}`,
-       502
-     );
-   }
- 
--  if (!response.ok && response.body) {
-+  if (!response.ok) {
-     // 非直播正常响应（403/404 等）：透传原始状态码便于前端与开发者工具定位
-     // （一律包成 502 会掩盖「token 过期 403」与「源瞬断」的区别）
--    try { await response.body.cancel(); } catch { /* 忽略 */ }
-+    try { await response.body?.cancel(); } catch { /* 忽略 */ }
-     return NextResponse.json(
-       { error: `直播流上游返回 ${response.status}` },
-       {
-@@ -238,7 +267,7 @@ export async function handleLiveStreamRequest(req: Request, targetUrl: string):
-   const contentType = response.headers.get('content-type') || '';
-   const isM3u8 =
-     contentType.includes('mpegurl') || contentType.includes('x-mpegurl') ||
--    isM3u8TargetUrl(targetUrl);
-+    isM3u8TargetUrl(targetUrl) || isM3u8TargetUrl(finalUrl);
- 
-   // HLS manifest：重写变体/分片地址指向本路由，保证后续请求同源同鉴权。
-   // 关键：以重定向后的最终 URL 为 base 解析相对地址（gslb 调度源 302 后路径会变）
-diff --git a/src/lib/quality-probe-queue.ts b/src/lib/quality-probe-queue.ts
-index a5b7838..b5ea5ea 100644
---- a/src/lib/quality-probe-queue.ts
-+++ b/src/lib/quality-probe-queue.ts
-@@ -127,7 +127,10 @@ export function createProbeQueue(deps: ProbeQueueDeps): ProbeQueue {
-             await Promise.race([
-               runPromise,
-               new Promise<never>((_, reject) => {
--                watchdog = setTimeout(() => reject(new Error('探测超时')), timeoutMs);
-+                watchdog = setTimeout(() => {
-+                  controller.abort();
-+                  reject(new Error('探测超时'));
-+                }, timeoutMs);
-               }),
-             ]);
-           } finally {
-diff --git a/src/lib/quality-probe.test.ts b/src/lib/quality-probe.test.ts
-index c1e6e81..d906d33 100644
---- a/src/lib/quality-probe.test.ts
-+++ b/src/lib/quality-probe.test.ts
-@@ -3,7 +3,13 @@ import { probeEpisodeOrder, probeQuality } from './quality-probe';
- import type { SourceConfig } from './types';
- 
- const mocks = vi.hoisted(() => ({ fetchUpstream: vi.fn() }));
--vi.mock('./fetch-utils', () => ({ fetchUpstream: mocks.fetchUpstream }));
-+vi.mock('./fetch-utils', () => ({
-+  fetchUpstream: mocks.fetchUpstream,
-+  fetchUpstreamWithMeta: async (url: string, opts?: unknown) => ({
-+    res: await mocks.fetchUpstream(url, opts),
-+    finalUrl: url,
-+  }),
-+}));
- // 探测 대상由用例自己提供，跳过 SSRF 校验（那是 ssrf.test.ts 的职责）
- vi.mock('./ssrf', () => ({ checkUpstreamAllowed: () => Promise.resolve({ ok: true }) }));
- 
-diff --git a/src/lib/quality-probe.ts b/src/lib/quality-probe.ts
-index 519e477..e813da2 100644
---- a/src/lib/quality-probe.ts
-+++ b/src/lib/quality-probe.ts
-@@ -5,7 +5,7 @@ import {
-   parseTsVideoResolution,
- } from './codec-parse';
- import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from './cms-parser';
--import { fetchUpstream } from './fetch-utils';
-+import { fetchUpstream, fetchUpstreamWithMeta } from './fetch-utils';
- import { inferHeightFromBitrate } from './quality';
- import { checkUpstreamAllowed } from './ssrf';
- import type { QualityProbeItem, QualityProbeResult, SourceConfig } from './types';
-@@ -122,9 +122,10 @@ export function parseMediaPlaylist(text: string): MediaPlaylistInfo {
-       info.mediaSequence = Number.isNaN(seq) ? 0 : seq;
-       continue;
-     }
--    // 第一个非注释行即首个分片（可能是相对路径）
-+    // 第一个非注释行即首个分片（可能是相对路径），找到后立即停止，防止后续分片的 EXT-X-KEY 覆盖首个分片密钥
-     if (!line.startsWith('#') && info.firstSegment === undefined) {
-       info.firstSegment = line;
-+      break;
-     }
-   }
-   return info;
-@@ -333,7 +334,7 @@ async function probeEpisode(
-     return { height: buf ? parseMp4VideoResolution(buf)?.height : undefined };
-   }
- 
--  const res = await fetchUpstream(target, {
++  }
++
++  // detail 缺失时用接口地址的 origin 推导详情页根地址（与 /api/detail 的推导口径一致）
++  const detailRoot = (source.detail || originOf(source.url)).replace(/\/+$/, '');
++  if (!/^https?:\/\//.test(detailRoot)) return [];
++  const verdict = await checkUpstreamAllowed(detailRoot);
++  if (!verdict.ok) return [];
++  const detailRes = await fetchUpstream(`${detailRoot}/index.php/vod/detail/id/${id}.html`, {
++    timeoutMs: 6000,
++    headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
++    signal,
++  });
++  if (!detailRes.ok) return [];
++  return parseDetailPageHtml(await detailRes.text(), source).episodes;
++}
++
++/**
++ * 探测顺序：中间集优先，探不出再退到最后一集。
++ *
++ * 取中间集是因为部分源第一集是预告/广告片；但采集站常有个别集的分片缺失、加密或换过编码，
++ * 中间集恰好命中这种集，整部剧就一直是「未知」——用户不点进播放器的话没有实测回填的机会，
++ * 一次探不出等于永久未知，所以电视剧（多集）补一次最后一集。
++ * 单集影片（电影）无集可换，直接返回唯一那一集。
++ */
++export function probeEpisodeOrder(episodes: string[]): string[] {
++  if (episodes.length < 2) return episodes.slice(0, 1);
++  const mid = episodes[Math.floor(episodes.length / 2)] ?? episodes[0];
++  const last = episodes[episodes.length - 1];
++  return mid === last ? [mid] : [mid, last];
++}
++
++/** 探测单集地址：m3u8 走清单 → 分片两级，mp4 直链直接读 moov */
++async function probeEpisode(
++  target: string,
++  source: SourceConfig,
++  merged: AbortSignal,
++  signal?: AbortSignal
++): Promise<{ height?: number; error?: string }> {
++  // 末尾允许 ?query / #fragment：不少源在 .m3u8 后挂鉴权参数或分片锚点
++  const isM3u8 = /\.m3u8([?#]|$)/i.test(target);
++
++  if (!isM3u8) {
++    // mp4 直链：moov 里有分辨率。未 faststart 的文件 moov 在尾部，前缀拿不到 → 仍未知
++    if (!/\.mp4([?#]|$)/i.test(target)) return {};
++    const buf = await fetchBytesPrefix(target, SEGMENT_PREFIX_BYTES, source, merged);
++    return { height: buf ? parseMp4VideoResolution(buf)?.height : undefined };
++  }
++
 +  const { res, finalUrl } = await fetchUpstreamWithMeta(target, {
-     timeoutMs: 6000,
-     headers: probeHeaders(source),
-     signal: merged,
-@@ -344,8 +345,8 @@ async function probeEpisode(
-   const height = parseBestHeight(text);
-   if (height !== undefined) return { height };
- 
--  // 单码率媒体列表：m3u8 里没有档位信息，下沉到分片挖分辨率
--  return { height: await withSegmentBudget(target, text, source, merged, signal) };
++    timeoutMs: 6000,
++    headers: probeHeaders(source),
++    signal: merged,
++  });
++  if (!res.ok) return { error: `HTTP ${res.status}` };
++  const text = await readTextPrefix(res, M3U8_MAX_BYTES);
++
++  const height = parseBestHeight(text);
++  if (height !== undefined) return { height };
++
 +  // 单码率媒体列表：m3u8 里没有档位信息，下沉到分片挖分辨率（以重定向后的 finalUrl 解析相对分片路径）
 +  return { height: await withSegmentBudget(finalUrl, text, source, merged, signal) };
- }
- 
- /**
-diff --git a/src/lib/ssrf.ts b/src/lib/ssrf.ts
-index fa19b05..283a489 100644
---- a/src/lib/ssrf.ts
-+++ b/src/lib/ssrf.ts
-@@ -78,8 +78,8 @@ export function isValidProxyUrl(urlString: string): boolean {
-   try {
-     const parsed = new URL(urlString);
-     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
--    const host = stripBrackets(parsed.hostname); // "[::1]" 也要能被黑名单命中
--    if (BLOCKED_HOSTNAMES.has(host)) return false;
-+    const host = stripBrackets(parsed.hostname).toLowerCase().replace(/\.+$/, ''); // "[::1]" / "localhost." 也要能被命中
-+    if (!host || BLOCKED_HOSTNAMES.has(host) || host.endsWith('.localhost')) return false;
-     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
-       if (isPrivateIP(host)) return false;
-     }
-@@ -92,14 +92,18 @@ export function isValidProxyUrl(urlString: string): boolean {
- /** DNS 解析后校验目标主机名是否解析到内网/保留地址 */
- export async function isBlockedByDNS(urlString: string): Promise<boolean> {
-   try {
--    const hostname = stripBrackets(new URL(urlString).hostname);
-+    const hostname = stripBrackets(new URL(urlString).hostname).toLowerCase().replace(/\.+$/, '');
-+    if (!hostname || BLOCKED_HOSTNAMES.has(hostname) || hostname.endsWith('.localhost')) {
-+      return true;
++}
++
++/**
++ * 探测单条「源 + 影片」的画质。
++ * 返回的 height 为 undefined 表示「测不出」（单码率 / 直链 / 被拒），而非请求失败——
++ * 失败时带 error，前端据此区分「未知」与「探测失败」两种状态。
++ */
++export async function probeQuality(item: QualityProbeItem, signal?: AbortSignal): Promise<QualityProbeResult> {
++  const { source, id } = item;
++  const base: QualityProbeResult = { sourceKey: source.key, vodId: id };
++
++  if (!/^https?:\/\//.test(source.url || '') || !/^[\w-]+$/.test(id)) {
++    return { ...base, error: '无效的源或影片 ID' };
++  }
++  const verdict = await checkUpstreamAllowed(source.url);
++  if (!verdict.ok) return { ...base, error: verdict.reason };
++
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(new DOMException('画质探测超时', 'TimeoutError')), QUALITY_PROBE_TIMEOUT_MS);
++  // 客户端断开（关闭面板/切页）与单条死线合并为一个 signal
++  const signals = signal ? [signal, controller.signal] : [controller.signal];
++  const merged = AbortSignal.any(signals);
++
++  try {
++    const episodes = await fetchEpisodes(source, id, merged);
++    if (episodes.length === 0) return { ...base, error: '未找到播放资源' };
++
++    const startedAt = Date.now();
++    let lastError: string | undefined;
++    for (const target of probeEpisodeOrder(episodes)) {
++      const r = await probeEpisode(target, source, merged, signal);
++      if (r.height !== undefined) return { ...base, height: r.height };
++      if (r.error) lastError = r.error;
++      // 源站级拒绝（401/403）换集也不会变，不必再耗一轮超时
++      if (lastError && /^HTTP (401|403)$/.test(lastError)) break;
++      // 慢源换集重试会把 8s 总死线打穿，反而把「未知」变成「探测失败」：时间过半就不再换集
++      if (Date.now() - startedAt > QUALITY_PROBE_TIMEOUT_MS / 2) break;
 +    }
-     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
-       return isPrivateIP(hostname);
-     }
-     const result = await dns.lookup(hostname, { all: true });
-     return result.some((r) => isPrivateIP(r.address));
-   } catch {
--    return false; // 解析失败不阻断，交给后续请求处理
-+    // 配置了出网代理时连接层 SSRF 校验无法生效，本地 DNS 解析失败须 fail-closed 拦截代理内网域名
-+    return Boolean(getUpstreamProxyUrl());
-   }
- }
- 
-diff --git a/src/lib/store.test.ts b/src/lib/store.test.ts
-index a67b5d8..1559b5d 100644
---- a/src/lib/store.test.ts
-+++ b/src/lib/store.test.ts
-@@ -209,6 +209,18 @@ describe('订阅同步的 store 语义', () => {
-     expect(store().liveSelectedUrls).toEqual([shared]);
-     expect(store().liveFavorites).toContain(exclusive);
-   });
++    return lastError ? { ...base, error: lastError } : base;
++  } catch (err) {
++    // 客户端主动中止：不算失败，也不该污染缓存
++    if (signal?.aborted) throw err;
++    return { ...base, error: err instanceof Error ? err.message : '探测失败' };
++  } finally {
++    clearTimeout(timer);
++  }
++}
 +
-+  it('删除订阅：手动添加的直播源与其他订阅独占直播源不被误删', () => {
-+    const manual = 'https://live.example.com/manual.m3u';
-+    const subBOnly = 'https://live.example.com/b-only.m3u';
-+    const subAOnly = 'https://live.example.com/a-only.m3u';
-+    store().addLiveSubscription(manual, '手动');
-+    store().applySubscriptionLive('https://a.example.com/list.json', [{ name: 'A独占', url: subAOnly }]);
-+    store().applySubscriptionLive('https://b.example.com/list.json', [{ name: 'B独占', url: subBOnly }]);
-+
-+    store().removeSubscription('https://a.example.com/list.json');
-+    expect(store().liveSubscriptions.map((s) => s.url).sort()).toEqual([manual, subBOnly].sort());
-+  });
- });
- 
- describe('可撤销删除与订阅同步状态', () => {
-diff --git a/src/lib/store.ts b/src/lib/store.ts
-index 09d37d0..87a6206 100644
---- a/src/lib/store.ts
-+++ b/src/lib/store.ts
-@@ -448,22 +448,27 @@ export const useAppStore = create<AppState>()(
- 
-       removeSubscription: (url) => {
-         const prefix = subKeyPrefix(url);
--        // 多归属：删除订阅只移除自己的引用；仍被其他订阅共享的直播源保留，
--        // 仅当没有任何订阅再引用时才移除条目（连同启用状态与最近观看，收藏始终保留）
--        const removedLive = get().liveSubscriptions
--          .filter((s) => s.fromSubscriptions.includes(url))
--          .map((s) => {
--            const rest = s.fromSubscriptions.filter((u) => u !== url);
--            return { entry: s, orphan: rest.length === 0, rest };
--          });
--        const orphanUrls = new Set(removedLive.filter((r) => r.orphan).map((r) => r.entry.url));
-+        // 多归属：删除订阅只移除自己的引用；未归属该订阅的源（含手动添加）必须保留；
-+        // 仍被其他订阅共享的直播源保留，仅当没有任何订阅再引用时才移除条目（收藏始终保留）
-+        const orphanUrls = new Set<string>();
-+        const nextLiveSubscriptions = [];
-+        for (const s of get().liveSubscriptions) {
-+          if (!s.fromSubscriptions.includes(url)) {
-+            nextLiveSubscriptions.push(s);
-+            continue;
-+          }
-+          const rest = s.fromSubscriptions.filter((u) => u !== url);
-+          if (rest.length === 0) {
-+            orphanUrls.add(s.url);
-+          } else {
-+            nextLiveSubscriptions.push({ ...s, fromSubscriptions: rest });
-+          }
-+        }
-         set({
-           subscriptions: get().subscriptions.filter((s) => s.url !== url),
-           customAPIs: get().customAPIs.filter((a) => !keyBelongsToSubscription(a.key, prefix)),
-           selectedKeys: get().selectedKeys.filter((k) => !keyBelongsToSubscription(k, prefix)),
--          liveSubscriptions: removedLive
--            .filter((r) => !r.orphan)
--            .map((r) => ({ ...r.entry, fromSubscriptions: r.rest })),
-+          liveSubscriptions: nextLiveSubscriptions,
-           liveSelectedUrls: get().liveSelectedUrls.filter((u) => !orphanUrls.has(u)),
-           // 收藏的频道是用户主动留下的，删除订阅时保留；其余残留状态一并清理
-           liveRecent: get().liveRecent.filter((r) => !r.sourceUrl || !orphanUrls.has(r.sourceUrl)),
-@@ -609,10 +614,11 @@ export const useAppStore = create<AppState>()(
-       setLiveEnvSources: (list) => {
-         // 预置直播源首次出现时自动启用；用户此后停用不会被反复勾回
-         const seen = new Set(get().liveEnvKeysSeen);
-+        const freshKeys = list.filter((s) => !seen.has(s.key)).map((s) => s.key);
-         const freshUrls = list.filter((s) => !seen.has(s.key)).map((s) => s.url);
-         set({
-           liveEnvSources: list,
--          liveEnvKeysSeen: [...get().liveEnvKeysSeen, ...list.map((s) => s.key)],
-+          liveEnvKeysSeen: [...get().liveEnvKeysSeen, ...freshKeys],
-           liveSelectedUrls: [...get().liveSelectedUrls, ...freshUrls],
-         });
-       },
-diff --git a/src/lib/video-cache.ts b/src/lib/video-cache.ts
-index d19ce57..1b543d1 100644
---- a/src/lib/video-cache.ts
-+++ b/src/lib/video-cache.ts
-@@ -252,6 +252,7 @@ export async function getCacheSummary(): Promise<CacheSummary> {
- }
- 
- export async function clearVideoCache(): Promise<void> {
-+  touchTimers.clear();
-   const store = cacheStore();
-   try {
-     if (store) await store.delete(VIDEO_CACHE_NAME);
-@@ -263,6 +264,7 @@ export async function deleteEpisodeCache(episodeKey: string): Promise<void> {
-   const store = cacheStore();
-   try {
-     const metas = await db.segmentMeta.where('episodeKey').equals(episodeKey).toArray();
-+    for (const m of metas) touchTimers.delete(m.key);
-     if (store) {
-       const cache = await store.open(VIDEO_CACHE_NAME);
-       await Promise.all(metas.map((m) => cache.delete(m.key)));
-diff --git a/src/lib/video-prefetcher.test.ts b/src/lib/video-prefetcher.test.ts
-index 6ab6378..421dd20 100644
---- a/src/lib/video-prefetcher.test.ts
-+++ b/src/lib/video-prefetcher.test.ts
-@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
- import { computeWindow, indexAtTime, VideoPrefetcher } from './video-prefetcher';
- import { buildSegmentCacheKey, clearVideoCache } from './video-cache';
- import { parseM3u8Playlist } from './m3u8-parse';
--import { rewriteM3u8 } from './m3u8';
-+import { PROXY_BASE, rewriteM3u8 } from './m3u8';
- 
- afterEach(async () => {
-   vi.unstubAllGlobals();
-@@ -207,14 +207,14 @@ describe('VideoPrefetcher.ensure 幂等', () => {
- describe('缓存 key 归一（代理形态根相对地址）', () => {
-   const APP = 'https://app.example.com';
-   const UPSTREAM = 'https://cdn.example.com/live/index.m3u8';
--  const MANIFEST = `/api/proxy?url=${encodeURIComponent(UPSTREAM)}`;
-+  const MANIFEST = `${PROXY_BASE}${encodeURIComponent(UPSTREAM)}`;
- 
-   beforeEach(() => {
-     vi.stubGlobal('document', { baseURI: `${APP}/watch` });
-   });
- 
-   it('同一分片的相对形式与绝对形式收敛为同一个 key', () => {
--    const rel = '/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Flive%2Fseg1.ts';
-+    const rel = `${PROXY_BASE}https%3A%2F%2Fcdn.example.com%2Flive%2Fseg1.ts`;
-     expect(buildSegmentCacheKey(rel)).toBe(buildSegmentCacheKey(`${APP}${rel}`));
-   });
- 
-diff --git a/src/lib/video-prefetcher.ts b/src/lib/video-prefetcher.ts
-index 04eca64..2c8d6f6 100644
---- a/src/lib/video-prefetcher.ts
-+++ b/src/lib/video-prefetcher.ts
-@@ -215,7 +215,7 @@ export class VideoPrefetcher {
- 
-     let parsed: ParsedPlaylist;
-     try {
--      parsed = await parseM3u8Playlist(options.m3u8Url);
-+      parsed = await parseM3u8Playlist(options.m3u8Url, 0, undefined, { signal: this.abort.signal });
-     } catch (err) {
-       if (generation !== this.generation) return;
-       this.setState({
++/**
++ * 分片解析阶段的独立预算。
++ * 走到这里说明 m3u8 已经拿到、源是通的，所以这一阶段的失败只当作「没探出画质」，
++ * 不能升级成探测失败——否则前端会把一个好源标成「未探到」。
++ */
++async function withSegmentBudget(
++  playlistUrl: string,
++  text: string,
++  source: SourceConfig,
++  merged: AbortSignal,
++  clientSignal?: AbortSignal
++): Promise<number | undefined> {
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(new DOMException('分片解析超时', 'TimeoutError')), SEGMENT_BUDGET_MS);
++  try {
++    return await probeSegmentResolution(text, playlistUrl, source, AbortSignal.any([merged, controller.signal]));
++  } catch {
++    if (clientSignal?.aborted) throw new DOMException('已取消', 'AbortError');
++    return undefined;
++  } finally {
++    clearTimeout(timer);
++  }
++}
