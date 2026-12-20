@@ -1,3 +1,90 @@
+diff --git a/src/app/api/config/route.ts b/src/app/api/config/route.ts
+new file mode 100644
+index 0000000..5aab6fc
+--- /dev/null
++++ b/src/app/api/config/route.ts
+@@ -0,0 +1,81 @@
++import { NextResponse } from 'next/server';
++import { sessionFromCookieHeader } from '@/lib/auth';
++import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
++import { dirname, join } from 'node:path';
++
++export const runtime = 'nodejs';
++
++/**
++ * 数据源服务端持久化（跨设备 / 跨浏览器同步）。
++ *
++ * 客户端设置（采集站、勾选、订阅、直播源）默认只存在浏览器 localStorage，
++ * 换无痕窗口或另一台电脑就是空的。这里把它们落到飞牛应用数据目录的
++ * sources.json，任何登录设备首次打开都会从服务端恢复。
++ *
++ * 鉴权：登录 Cookie（ltv_session），未登录读写一律 401。
++ */
++function dataDir(): string {
++  return (
++    process.env.DATA_DIR ||
++    process.env.TRIM_PKGVAR ||
++    '/vol1/@appdata/libretv/data'
++  );
++}
++
++function configPath(): string {
++  return join(dataDir(), 'sources.json');
++}
++
++export async function GET(req: Request) {
++  if (!sessionFromCookieHeader(req.headers.get('cookie'))) {
++    return NextResponse.json({ error: '未登录' }, { status: 401 });
++  }
++  const p = configPath();
++  if (!existsSync(p)) return NextResponse.json({ data: null });
++  try {
++    return NextResponse.json({ data: JSON.parse(readFileSync(p, 'utf-8')) });
++  } catch {
++    // 文件存在却读不出来（损坏 / 权限）：不能当成「没有数据」返回，否则客户端会
++    // 以为服务端为空并用本地状态回写覆盖。返回 5xx 让客户端保持本地且暂不回写。
++    return NextResponse.json({ error: '服务端配置读取失败' }, { status: 500 });
++  }
++}
++
++export async function POST(req: Request) {
++  if (!sessionFromCookieHeader(req.headers.get('cookie'))) {
++    return NextResponse.json({ error: '未登录' }, { status: 401 });
++  }
++  try {
++    const body = await req.json();
++    // 只允许已知字段，防止客户端塞入任意内容
++    const allowed = [
++      'customAPIs',
++      'selectedKeys',
++      'subscriptions',
++      'liveSubscriptions',
++      'liveSelectedUrls',
++    ] as const;
++    const data: Record<string, unknown> = {};
++    for (const key of allowed) {
++      if (body && Array.isArray(body[key])) data[key] = body[key];
++    }
++    const p = configPath();
++    mkdirSync(dirname(p), { recursive: true });
++    // 原子落盘：先写临时文件再 rename，避免进程中断或并发读取到半截 JSON
++    const tmp = `${p}.${process.pid}.tmp`;
++    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
++    try {
++      renameSync(tmp, p);
++    } catch (err) {
++      try {
++        unlinkSync(tmp);
++      } catch {
++        /* 忽略清理失败，保留原始错误 */
++      }
++      throw err;
++    }
++    return NextResponse.json({ ok: true });
++  } catch {
++    return NextResponse.json({ error: '保存失败' }, { status: 502 });
++  }
++}
 diff --git a/src/app/api/detail/route.ts b/src/app/api/detail/route.ts
 index 2032165..20522c3 100644
 --- a/src/app/api/detail/route.ts
@@ -249,6 +336,86 @@ index aea29b7..e6d0645 100644
  
      let parsed;
      try {
+diff --git a/src/app/globals.css b/src/app/globals.css
+index 1e4f482..fb24ac5 100644
+--- a/src/app/globals.css
++++ b/src/app/globals.css
+@@ -81,9 +81,38 @@ body {
+     'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+ }
+ 
++/* 全局字号放大：Tailwind 默认 text-xs=12px / text-sm=14px 偏小，整站统一上调。
++   html 基准调大让 rem 字号类整体放大，再对最常用档位显式覆盖（带 html 前缀提高优先级）。 */
++html {
++  font-size: 24px;
++}
++html .text-xs {
++  font-size: 20px !important;
++  line-height: 1.4;
++}
++html .text-sm {
++  font-size: 22px !important;
++  line-height: 1.45;
++}
++html .text-base {
++  font-size: 25px !important;
++}
++html .text-lg {
++  font-size: 27px !important;
++}
++html .text-\[13px\] {
++  font-size: 18px !important;
++}
++html .text-\[11px\] {
++  font-size: 17px !important;
++}
++html .text-\[10px\] {
++  font-size: 16px !important;
++}
++
+ @layer components {
+   .card {
+-    @apply bg-card border border-line rounded-lg overflow-hidden transition-all duration-200;
++    @apply bg-card border border-line rounded-2xl overflow-hidden shadow-sm transition-all duration-200 hover:shadow-md;
+   }
+   .btn {
+     @apply inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed;
+diff --git a/src/app/page.tsx b/src/app/page.tsx
+index 8cd760b..50c509e 100644
+--- a/src/app/page.tsx
++++ b/src/app/page.tsx
+@@ -181,7 +181,7 @@ function HomeContent() {
+     <div className="min-h-screen flex flex-col">
+       <Header />
+ 
+-      <main className="relative flex-1 max-w-6xl w-full mx-auto px-4 py-6">
++      <main className="relative flex-1 w-full px-3 sm:px-4 md:px-6 lg:px-8 xl:px-10 py-6">
+         {/* 首屏氛围渐变 */}
+         {!urlQuery && (
+           <div
+@@ -344,7 +344,7 @@ function HomeContent() {
+               <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
+             ) : list.length > 0 ? (
+               <>
+-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-start">
++                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-x-6 gap-y-7 items-start">
+                   {visibleGroups.map((group) => (
+                     <AggregatedCard
+                       key={group.key}
+@@ -398,11 +398,11 @@ function HomeContent() {
+ 
+ function ResultsSkeleton() {
+   return (
+-    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
++    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-x-6 gap-y-7">
+       {Array.from({ length: 6 }).map((_, i) => (
+         // 结构对齐真实结果卡（左侧缩略图 + 右侧文字块），避免占位与真实卡片形状不符
+         <div key={i} className="card flex h-28 overflow-hidden">
+-          <div className="w-[105px] sm:w-[120px] shrink-0 bg-chip animate-pulse" />
++          <div className="w-[120px] sm:w-[150px] md:w-[170px] shrink-0 bg-chip animate-pulse" />
+           <div className="flex-1 p-2.5 space-y-2">
+             <div className="h-4 w-3/4 rounded bg-chip animate-pulse" />
+             <div className="h-3 w-1/2 rounded bg-chip animate-pulse" />
 diff --git a/src/app/watch/page.tsx b/src/app/watch/page.tsx
 index a9cba19..5f4d994 100644
 --- a/src/app/watch/page.tsx
@@ -265,10 +432,18 @@ index a9cba19..5f4d994 100644
        sp.set('index', String(index));
        sp.set('url', episodes[index] || directUrl);
 diff --git a/src/components/auth.tsx b/src/components/auth.tsx
-index 11e5c38..aecf590 100644
+index 11e5c38..58f2f4a 100644
 --- a/src/components/auth.tsx
 +++ b/src/components/auth.tsx
-@@ -59,6 +59,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
+@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
+ import { useQueryClient } from '@tanstack/react-query';
+ import { api, onUnauthorized, STATUS_QUERY_KEY } from '@/lib/client-api';
+ import { applyEnvPresets } from '@/lib/subscription-sync';
++import { restoreSourcesFromServer } from '@/lib/store';
+ import type { AuthStatusResponse } from '@/lib/types';
+ import { useToast } from './toast';
+ 
+@@ -59,6 +60,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
          setSetupRequired(!s.passwordRequired);
          setVersion(s.version);
          setChecked(true);
@@ -279,6 +454,152 @@ index 11e5c38..aecf590 100644
        })
        .catch(() => {
          if (!cancelled) setChecked(true);
+@@ -108,6 +113,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
+           queryFn: () => api.status(),
+           staleTime: 0,
+         }));
++      // 先从服务端恢复用户保存的数据源（新设备 / 无痕窗口的关键路径），再应用
++      // 部署者预置：预置订阅会写入本地 store，若先执行会让恢复逻辑误以为本机
++      // 已有数据而跳过，云端配置就永远回不来（还会被随后的自动回写覆盖）。
++      await restoreSourcesFromServer();
+       if (status) await applyEnvPresets(status, { verified: true });
+     } catch {
+       // 补拉预置数据失败不影响登录后的正常使用
+diff --git a/src/components/douban-section.tsx b/src/components/douban-section.tsx
+index c7a190b..0375c90 100644
+--- a/src/components/douban-section.tsx
++++ b/src/components/douban-section.tsx
+@@ -1,6 +1,6 @@
+ 'use client';
+ 
+-import { useEffect, useMemo, useRef, useState } from 'react';
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+ import { api } from '@/lib/client-api';
+ import { useAppStore } from '@/lib/store';
+@@ -98,14 +98,7 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
+       {!custom && (
+         <div className="flex items-center justify-between mb-3">
+           <div className="flex items-center gap-2">
+-            <div className="flex bg-chip rounded-lg p-0.5">
+-              <TypeButton active={type === 'movie'} onClick={() => switchType('movie')}>
+-                电影
+-              </TypeButton>
+-              <TypeButton active={type === 'tv'} onClick={() => switchType('tv')}>
+-                剧集
+-              </TypeButton>
+-            </div>
++            <TabBar type={type} onSwitch={switchType} />
+           </div>
+         </div>
+       )}
+@@ -152,7 +145,7 @@ function DoubanView({ onPick }: { onPick: (title: string) => void }) {
+       ) : items.length === 0 ? (
+         <p className="text-center text-sm text-faint py-8">该分类暂无推荐内容</p>
+       ) : (
+-        <div data-recommendation-grid className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
++        <div data-recommendation-grid className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+           {items.map((item) => (
+             <DoubanCard key={item.id} item={item} onClick={() => onPick(item.title)} />
+           ))}
+@@ -212,7 +205,7 @@ function BangumiView({ onPick }: { onPick: (title: string) => void }) {
+       ) : query.isLoading ? (
+         <GridSkeleton />
+       ) : (
+-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
++        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+           {items.map((item) => (
+             <DoubanCard key={item.id} item={item} onClick={() => onPick(item.title)} />
+           ))}
+@@ -257,7 +250,7 @@ function HotListView({ onPick }: { onPick: (title: string) => void }) {
+       ) : query.isLoading ? (
+         <GridSkeleton />
+       ) : (
+-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
++        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+           {items.map((item) => (
+             <DoubanCard key={item.id} item={item} onClick={() => onPick(item.title)} />
+           ))}
+@@ -269,7 +262,7 @@ function HotListView({ onPick }: { onPick: (title: string) => void }) {
+ 
+ function GridSkeleton() {
+   return (
+-    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2.5">
++    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+       {Array.from({ length: 16 }).map((_, i) => (
+         <div key={i}>
+           <div className="aspect-[2/3] rounded-lg bg-chip animate-pulse" />
+@@ -297,7 +290,10 @@ function ChipButton({ active, onClick, children }: { active: boolean; onClick: (
+ function TypeButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+   return (
+     <button
+-      className={cn('px-3.5 py-1.5 rounded-md text-sm transition-colors', active ? 'bg-accent text-on-accent' : 'text-muted hover:text-content')}
++      className={cn(
++        'relative z-10 px-4 py-1.5 rounded-lg text-sm font-medium transition-all duration-200',
++        active ? 'text-on-accent' : 'text-muted hover:text-content hover:scale-[1.03] active:scale-95'
++      )}
+       onClick={onClick}
+       aria-pressed={active}
+     >
+@@ -305,3 +301,58 @@ function TypeButton({ active, onClick, children }: { active: boolean; onClick: (
+     </button>
+   );
+ }
++
++/**
++ * 电影 / 剧集 滑动指示器 Tab。
++ * 指示器位置与宽度按选中按钮的真实几何动态测量（offsetLeft/offsetWidth），
++ * 不依赖按钮是否等宽——字号放大后两档按钮宽度可能不同，写死百分比会错位。
++ */
++function TabBar({ type, onSwitch }: { type: 'movie' | 'tv'; onSwitch: (t: 'movie' | 'tv') => void }) {
++  const trackRef = useRef<HTMLDivElement>(null);
++  const [pill, setPill] = useState({ x: 0, w: 0 });
++
++  const updatePill = useCallback(() => {
++    const track = trackRef.current;
++    if (!track) return;
++    const idx = type === 'movie' ? 0 : 1;
++    // 轨道子元素顺序是 [滑块 span, 电影 button, 剧集 button]，必须直接取 button
++    const btns = track.querySelectorAll('button');
++    const btn = btns[idx] as HTMLElement | undefined;
++    if (!btn) return;
++    // offsetLeft 以轨道 padding 边为原点（含 p-1 的 4px 内边距）。滑块 span 用
++    // left-0 定位在 padding 边起点，再加同一个 translateX 才能与按钮左缘对齐；
++    // 缺 left-0 时静态位置落在内容区起点，会整体右偏一个 padding。
++    setPill({ x: btn.offsetLeft, w: btn.offsetWidth });
++  }, [type]);
++
++  useEffect(() => {
++    updatePill();
++    const onResize = () => updatePill();
++    window.addEventListener('resize', onResize);
++    // 容器自身宽度变化（滚动条出现、布局切换等）不触发 window resize，单独监听轨道
++    const track = trackRef.current;
++    const observer =
++      track && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => updatePill()) : null;
++    if (track && observer) observer.observe(track);
++    return () => {
++      window.removeEventListener('resize', onResize);
++      observer?.disconnect();
++    };
++  }, [updatePill]);
++
++  return (
++    <div ref={trackRef} className="relative flex bg-chip rounded-xl p-1">
++      <span
++        aria-hidden
++        className="absolute left-0 top-1 bottom-1 rounded-lg bg-accent shadow-sm transition-transform duration-300 ease-out"
++        style={{ transform: `translateX(${pill.x}px)`, width: pill.w }}
++      />
++      <TypeButton active={type === 'movie'} onClick={() => onSwitch('movie')}>
++        电影
++      </TypeButton>
++      <TypeButton active={type === 'tv'} onClick={() => onSwitch('tv')}>
++        剧集
++      </TypeButton>
++    </div>
++  );
++}
 diff --git a/src/components/download-manager.tsx b/src/components/download-manager.tsx
 index 3738881..96fa892 100644
 --- a/src/components/download-manager.tsx
@@ -316,6 +637,45 @@ index 3738881..96fa892 100644
        running.current.delete(entry.id);
      }
      // 排队中尚未启动的 writer、或正在下载的目标都要释放，否则 .crswap / 文件锁会残留。
+diff --git a/src/components/header.tsx b/src/components/header.tsx
+index 44cd973..e2a56e3 100644
+--- a/src/components/header.tsx
++++ b/src/components/header.tsx
+@@ -44,12 +44,32 @@ export function Header({ showSearch = false }: { showSearch?: boolean }) {
+   return (
+     <>
+       <header className="sticky top-0 z-40 bg-surface/90 backdrop-blur border-b border-line">
+-        <div className="max-w-6xl mx-auto px-4 h-14 flex items-center gap-2 sm:gap-3">
++        <div className="w-full px-3 sm:px-4 md:px-6 lg:px-8 xl:px-10 h-14 flex items-center gap-2 sm:gap-3">
+           <Link href="/" aria-label="LibreTV 首页" className="flex items-center shrink-0">
+             {/* eslint-disable-next-line @next/next/no-img-element */}
+-            <img src={withBasePath('/icons/icon-512.png')} alt="LibreTV" className="w-7 h-7 rounded-lg" />
++            <img src={withBasePath("/icons/icon-512.png")} alt="LibreTV" className="w-7 h-7 rounded-lg" />
+           </Link>
+ 
++          {/* 非首页时显示「返回首页」按钮：直播 / 播放页等内容较长的页面可一键回主页 */}
++          {pathname !== '/' && (
++            <Link
++              href="/"
++              aria-label="返回首页"
++              className="shrink-0 inline-flex items-center gap-1 rounded-full bg-chip px-3 py-1.5 text-sm text-muted hover:text-content hover:bg-hover transition-colors"
++            >
++              <svg
++                className="w-4 h-4"
++                fill="none"
++                stroke="currentColor"
++                viewBox="0 0 24 24"
++                aria-hidden
++              >
++                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
++              </svg>
++              <span className="hidden sm:inline">首页</span>
++            </Link>
++          )}
++
+           {showSearch && (
+             <form
+               className="flex-1 max-w-xl hidden sm:block"
 diff --git a/src/components/live-player.tsx b/src/components/live-player.tsx
 index ddfdf56..78a8d19 100644
 --- a/src/components/live-player.tsx
@@ -419,6 +779,48 @@ index 0b89b58..83ac888 100644
              backgroundSize: 'contain',
              backgroundPosition: 'center',
              backgroundRepeat: 'no-repeat',
+diff --git a/src/components/providers.tsx b/src/components/providers.tsx
+index a3b29a8..6f79b8b 100644
+--- a/src/components/providers.tsx
++++ b/src/components/providers.tsx
+@@ -6,7 +6,7 @@ import { ToastProvider } from './toast';
+ import { AuthProvider } from './auth';
+ import { ThemeProvider } from './theme';
+ import { GlobalDownloadManager } from './download-manager';
+-import { useAppStore, hydrateLiveProbeResults } from '@/lib/store';
++import { useAppStore, hydrateLiveProbeResults, restoreSourcesFromServer, syncSourcesToServer } from '@/lib/store';
+ import { api, STATUS_QUERY_KEY } from '@/lib/client-api';
+ import { applyEnvPresets } from '@/lib/subscription-sync';
+ 
+@@ -34,15 +34,26 @@ export function Providers({ children }: { children: ReactNode }) {
+         // 与 AuthProvider 共用同一 query key，/api/status 全站只发一次
+         return queryClient.fetchQuery({ queryKey: STATUS_QUERY_KEY, queryFn: () => api.status() });
+       })
+-      .then((d) => {
++      .then(async (d) => {
+         // 预置数据（DEFAULT_SOURCES / DEFAULT_LIVE_SOURCES / DEFAULT_SUBSCRIPTIONS）
+         // 预置订阅要经鉴权接口拉取，首屏这次可能发生在登录之前而 401 静默失败；
+         // 登录成功后由 AuthProvider 再调一次 applyEnvPresets 补齐（函数幂等）
+-        if (d) return applyEnvPresets(d);
++        // 先从服务端恢复用户数据源（跨设备同步）：本地为空且服务端有数据时覆盖。
++        // 必须在 applyEnvPresets 之前——预置源 / 预置订阅会写入本地 store，先跑的话
++        // 会让恢复的「本地已有数据就跳过」判定误命中，新设备永远拿不到云端配置；
++        // 预置写入触发的自动回写也会把不完整状态覆盖到服务端。
++        await restoreSourcesFromServer();
++        if (d) await applyEnvPresets(d);
+       })
+       .catch(() => {});
+   }, [queryClient]);
+ 
++  // 数据源变更自动保存到服务端（防抖 800ms），换无痕窗口 / 新电脑登录后自动恢复
++  useEffect(() => {
++    const unsub = useAppStore.subscribe(() => syncSourcesToServer());
++    return () => unsub();
++  }, []);
++
+   return (
+     <QueryClientProvider client={queryClient}>
+       <ThemeProvider>
 diff --git a/src/components/site-footer.tsx b/src/components/site-footer.tsx
 index 3665ce9..960851f 100644
 --- a/src/components/site-footer.tsx
@@ -437,6 +839,123 @@ index 3665ce9..960851f 100644
      if (cached) {
        setState(
          compareVersions(cached, current) > 0
+diff --git a/src/components/video-card.tsx b/src/components/video-card.tsx
+index 568e40e..4eccf6b 100644
+--- a/src/components/video-card.tsx
++++ b/src/components/video-card.tsx
+@@ -145,7 +145,7 @@ export function AggregatedCard({
+   return (
+     <div
+       ref={inViewRef}
+-      className={cn('card', !multi && 'hover:scale-[1.02] hover:shadow-md', multi && expanded && 'ring-1 ring-accent/40')}
++      className={cn('card', !multi && 'hover:scale-[1.02]', multi && expanded && 'ring-1 ring-accent/40')}
+     >
+       {/* 不用 h-full：展开面板需要撑高卡片，等高裁切会让面板不可见 */}
+       <div
+@@ -162,7 +162,7 @@ export function AggregatedCard({
+         }}
+       >
+         {showImg ? (
+-          <div className="relative flex-shrink-0 w-[105px] sm:w-[120px] aspect-[2/3] bg-chip">
++          <div className="relative flex-shrink-0 w-[120px] sm:w-[150px] md:w-[170px] lg:w-[190px] aspect-[2/3] bg-chip">
+             <SmartImage
+               url={group.pic}
+               mode={imageProxyMode}
+@@ -179,7 +179,7 @@ export function AggregatedCard({
+             )}
+           </div>
+         ) : (
+-          <div className="relative flex-shrink-0 w-[105px] sm:w-[120px] aspect-[2/3] bg-chip flex items-center justify-center">
++          <div className="relative flex-shrink-0 w-[120px] sm:w-[150px] md:w-[170px] lg:w-[190px] aspect-[2/3] bg-chip flex items-center justify-center">
+             <svg className="w-8 h-8 text-faint" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M7 4v16m10-16v16M3 6a1 1 0 011-1h1a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6zm4 0a1 1 0 011-1h1a1 1 0 011 1v12a1 1 0 01-1 1h-1a1 1 0 01-1-1V6zm8 0a1 1 0 011-1h1a1 1 0 011 1v12a1 1 0 01-1 1h-1a1 1 0 01-1-1V6zm4 0a1 1 0 011-1h1a1 1 0 011 1v12a1 1 0 01-1 1h-1a1 1 0 01-1-1V6z" />
+             </svg>
+@@ -191,9 +191,9 @@ export function AggregatedCard({
+           </div>
+         )}
+ 
+-        <div className="p-2.5 flex flex-col flex-grow min-w-0">
++        <div className="p-3.5 flex flex-col flex-grow min-w-0">
+           <div className="flex-grow">
+-            <h3 className="font-semibold text-sm text-content mb-1.5 line-clamp-2" title={group.name}>
++            <h3 className="font-semibold text-base text-content mb-2 leading-snug line-clamp-2" title={group.name}>
+               {group.name}
+             </h3>
+             <div className="flex flex-wrap gap-1 mb-1.5">
+@@ -209,10 +209,10 @@ export function AggregatedCard({
+                 />
+               )}
+             </div>
+-            <p className="text-xs text-muted line-clamp-2 mb-2">{group.remarks || '暂无介绍'}</p>
++            <p className="text-[13px] text-muted line-clamp-2 mb-2.5">{group.remarks || '暂无介绍'}</p>
+           </div>
+           <div className="flex items-center justify-between gap-1.5 mt-auto pt-1.5 border-t border-line">
+-            <span className="tag bg-chip text-muted truncate max-w-[80%]">
++            <span className="tag bg-chip text-[11px] text-muted truncate max-w-[80%] px-2 py-1">
+               {multi ? `${group.items.length} 个来源` : group.items[0].sourceName}
+             </span>
+             {multi && (
+@@ -246,7 +246,7 @@ export function AggregatedCard({
+       </div>
+ 
+       {multi && expanded && (
+-        <div className="border-t border-line p-2.5 animate-fade-in">
++        <div className="border-t border-line p-3.5 animate-fade-in">
+           <div className="flex items-baseline justify-between gap-2 mb-1.5">
+             <p className="text-[10px] text-faint">
+               选择来源
+@@ -354,7 +354,7 @@ export function VideoCard({ item, onClick }: { item: SearchResultItem; onClick:
+     >
+       <div className="flex h-full">
+         {showImg ? (
+-          <div className="relative flex-shrink-0 w-[105px] sm:w-[120px] aspect-[2/3] bg-chip">
++          <div className="relative flex-shrink-0 w-[120px] sm:w-[150px] md:w-[170px] lg:w-[190px] aspect-[2/3] bg-chip">
+             <SmartImage
+               url={item.pic}
+               mode={imageProxyMode}
+@@ -366,26 +366,26 @@ export function VideoCard({ item, onClick }: { item: SearchResultItem; onClick:
+             <div className="absolute inset-0 bg-gradient-to-r from-black/30 to-transparent" />
+           </div>
+         ) : (
+-          <div className="flex-shrink-0 w-[105px] sm:w-[120px] aspect-[2/3] bg-chip flex items-center justify-center">
++          <div className="flex-shrink-0 w-[120px] sm:w-[150px] md:w-[170px] lg:w-[190px] aspect-[2/3] bg-chip flex items-center justify-center">
+             <svg className="w-8 h-8 text-faint" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M7 4v16m10-16v16M3 6a1 1 0 011-1h1a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V6zm4 0a1 1 0 011-1h1a1 1 0 011 1v12a1 1 0 01-1 1h-1a1 1 0 01-1-1V6zm8 0a1 1 0 011-1h1a1 1 0 011 1v12a1 1 0 01-1 1h-1a1 1 0 01-1-1V6zm4 0a1 1 0 011-1h1a1 1 0 011 1v12a1 1 0 01-1 1h-1a1 1 0 01-1-1V6z" />
+             </svg>
+           </div>
+         )}
+ 
+-        <div className="p-2.5 flex flex-col flex-grow min-w-0">
++        <div className="p-3.5 flex flex-col flex-grow min-w-0">
+           <div className="flex-grow">
+-            <h3 className="font-semibold text-sm text-content mb-1.5 line-clamp-2" title={item.name}>
++            <h3 className="font-semibold text-base text-content mb-2 leading-snug line-clamp-2" title={item.name}>
+               {item.name}
+             </h3>
+             <div className="flex flex-wrap gap-1 mb-1.5">
+               {item.typeName && <span className="tag bg-accent/15 text-accent">{item.typeName}</span>}
+               {item.year && <span className="tag bg-purple-500/15 text-purple-600 dark:text-purple-300">{item.year}</span>}
+             </div>
+-            <p className="text-xs text-muted line-clamp-2 mb-2">{formatRemarks(item.remarks) || '暂无介绍'}</p>
++            <p className="text-[13px] text-muted line-clamp-2 mb-2.5">{formatRemarks(item.remarks) || '暂无介绍'}</p>
+           </div>
+           <div className="flex items-center justify-between mt-auto pt-1.5 border-t border-line">
+-            <span className="tag bg-chip text-muted truncate max-w-[80%]">{item.sourceName}</span>
++            <span className="tag bg-chip text-[11px] text-muted truncate max-w-[80%] px-2 py-1">{item.sourceName}</span>
+           </div>
+         </div>
+       </div>
+@@ -437,8 +437,8 @@ export function DoubanCard({ item, onClick }: { item: { title: string; cover: st
+           </span>
+         )}
+       </div>
+-      <div className="p-2">
+-        <div className="text-xs font-medium text-content truncate" title={item.title}>
++      <div className="p-2.5">
++        <div className="text-sm font-semibold text-content truncate" title={item.title}>
+           {item.title}
+         </div>
+       </div>
 diff --git a/src/lib/auth.ts b/src/lib/auth.ts
 index 3bf2994..eacdd5c 100644
 --- a/src/lib/auth.ts
@@ -1143,6 +1662,202 @@ index 8250f10..798eb5e 100644
  }
  
  /**
+diff --git a/src/lib/source-sync.test.ts b/src/lib/source-sync.test.ts
+new file mode 100644
+index 0000000..4f4b686
+--- /dev/null
++++ b/src/lib/source-sync.test.ts
+@@ -0,0 +1,190 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++// store.ts 运行时引用 db.ts（IndexedDB），node 测试环境下 mock 掉
++vi.mock('./db', () => ({
++  db: {},
++  clearLiveProbeResultsDb: vi.fn(async () => {}),
++  loadLiveProbeResults: vi.fn(async () => ({})),
++  saveLiveProbeResults: vi.fn(async () => {}),
++}));
++
++function jsonResponse(body: unknown, status = 200): Response {
++  return new Response(JSON.stringify(body), {
++    status,
++    headers: { 'Content-Type': 'application/json' },
++  });
++}
++
++const source = (key: string) => ({
++  key,
++  name: key,
++  url: `https://${key.toLowerCase()}.example.com/api.php/provide/vod`,
++});
++
++const serverData = (key: string) => ({
++  customAPIs: [source(key)],
++  selectedKeys: [key],
++  subscriptions: [],
++  liveSubscriptions: [],
++  liveSelectedUrls: [],
++});
++
++/** 每次重新加载 store 模块，拿到干净的模块级同步状态（armed / 快照 / 在途标记） */
++async function freshStore(base = '') {
++  vi.resetModules();
++  vi.stubEnv('NEXT_PUBLIC_BASE_PATH', base);
++  return await import('./store');
++}
++
++interface FetchCall {
++  url: string;
++  method: string;
++  body?: Record<string, unknown>;
++}
++
++function installFetch(handler: (url: string, init?: RequestInit) => Promise<Response> | Response) {
++  const calls: FetchCall[] = [];
++  const mock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
++    calls.push({
++      url: String(input),
++      method: (init?.method || 'GET').toUpperCase(),
++      body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined,
++    });
++    return handler(String(input), init);
++  });
++  vi.stubGlobal('fetch', mock);
++  return { mock, calls };
++}
++
++beforeEach(() => {
++  vi.useFakeTimers();
++});
++
++afterEach(() => {
++  vi.useRealTimers();
++  vi.unstubAllGlobals();
++  vi.unstubAllEnvs();
++});
++
++describe('数据源服务端同步（/api/config）', () => {
++  it('首轮恢复完成前不回写：本地已有数据也不会 POST', async () => {
++    const store = await freshStore();
++    const { calls } = installFetch(() => jsonResponse({ ok: true }));
++    store.useAppStore.setState({ customAPIs: [source('A')], selectedKeys: ['A'] });
++    store.syncSourcesToServer();
++    await vi.advanceTimersByTimeAsync(2000);
++    expect(calls).toEqual([]);
++  });
++
++  it('未登录（GET 401）不武装回写；恢复请求走运行时 basePath', async () => {
++    const store = await freshStore('/app/libretv');
++    const { calls } = installFetch(() => jsonResponse({ error: '未登录' }, 401));
++    await store.restoreSourcesFromServer();
++    expect(calls).toHaveLength(1);
++    expect(calls[0]).toMatchObject({ url: '/app/libretv/api/config', method: 'GET' });
++
++    store.useAppStore.setState({ customAPIs: [source('A')] });
++    store.syncSourcesToServer();
++    await vi.advanceTimersByTimeAsync(2000);
++    expect(calls).toHaveLength(1);
++  });
++
++  it('服务端有数据且本地为空：恢复到 store；POST 也走同一 basePath，状态一致时不重复回写', async () => {
++    const store = await freshStore('/app/libretv');
++    const { calls } = installFetch((_url, init) =>
++      (init?.method || 'GET').toUpperCase() === 'GET'
++        ? jsonResponse({ data: serverData('A') })
++        : jsonResponse({ ok: true })
++    );
++    await store.restoreSourcesFromServer();
++    expect(store.useAppStore.getState().customAPIs.map((s) => s.key)).toEqual(['A']);
++    expect(store.useAppStore.getState().selectedKeys).toEqual(['A']);
++
++    // 恢复后的 setState 本身会触发订阅；即使显式再调一次，内容相同也不该 POST
++    store.syncSourcesToServer();
++    await vi.advanceTimersByTimeAsync(2000);
++    expect(calls).toHaveLength(1);
++  });
++
++  it('恢复完成后清空全部数据源也会同步空态（删除能跨设备生效）', async () => {
++    const store = await freshStore('/app/libretv');
++    const { calls } = installFetch((_url, init) =>
++      (init?.method || 'GET').toUpperCase() === 'GET'
++        ? jsonResponse({ data: serverData('A') })
++        : jsonResponse({ ok: true })
++    );
++    await store.restoreSourcesFromServer();
++    store.useAppStore.setState({
++      customAPIs: [],
++      selectedKeys: [],
++      subscriptions: [],
++      liveSubscriptions: [],
++      liveSelectedUrls: [],
++    });
++    store.syncSourcesToServer();
++    await vi.advanceTimersByTimeAsync(1000);
++
++    const posts = calls.filter((c) => c.method === 'POST');
++    expect(posts).toHaveLength(1);
++    expect(posts[0].url).toBe('/app/libretv/api/config');
++    expect(posts[0].body).toMatchObject({
++      customAPIs: [],
++      selectedKeys: [],
++      subscriptions: [],
++      liveSubscriptions: [],
++      liveSelectedUrls: [],
++    });
++  });
++
++  it('本地已有数据：不被服务端覆盖，并把本地状态回写', async () => {
++    const store = await freshStore('/app/libretv');
++    store.useAppStore.setState({ customAPIs: [source('LOCAL')], selectedKeys: ['LOCAL'] });
++    const { calls } = installFetch((_url, init) =>
++      (init?.method || 'GET').toUpperCase() === 'GET'
++        ? jsonResponse({ data: serverData('SERVER') })
++        : jsonResponse({ ok: true })
++    );
++    await store.restoreSourcesFromServer();
++    expect(store.useAppStore.getState().customAPIs.map((s) => s.key)).toEqual(['LOCAL']);
++
++    await vi.advanceTimersByTimeAsync(1000);
++    const posts = calls.filter((c) => c.method === 'POST');
++    expect(posts).toHaveLength(1);
++    expect(posts[0].body?.customAPIs).toEqual([source('LOCAL')]);
++  });
++
++  it('写入串行化：在途 POST 期间的新变更等它结束后只补写最新快照', async () => {
++    const store = await freshStore();
++    let postCount = 0;
++    let releaseFirst!: () => void;
++    const { calls } = installFetch((_url, init) => {
++      if ((init?.method || 'GET').toUpperCase() === 'GET') return jsonResponse({ data: null });
++      postCount += 1;
++      if (postCount === 1) {
++        return new Promise<Response>((resolve) => {
++          releaseFirst = () => resolve(jsonResponse({ ok: true }));
++        });
++      }
++      return jsonResponse({ ok: true });
++    });
++    await store.restoreSourcesFromServer();
++
++    store.useAppStore.setState({ customAPIs: [source('ONE')] });
++    store.syncSourcesToServer();
++    await vi.advanceTimersByTimeAsync(800);
++    expect(postCount).toBe(1);
++    expect(calls.filter((c) => c.method === 'POST')[0].body?.customAPIs).toEqual([source('ONE')]);
++
++    store.useAppStore.setState({ customAPIs: [source('TWO')] });
++    store.syncSourcesToServer();
++    await vi.advanceTimersByTimeAsync(800);
++    // 第一个 POST 仍挂起：期间不能并发发出第二个
++    expect(postCount).toBe(1);
++
++    releaseFirst();
++    await vi.advanceTimersByTimeAsync(1);
++    const posts = calls.filter((c) => c.method === 'POST');
++    expect(posts).toHaveLength(2);
++    expect(posts[1].body?.customAPIs).toEqual([source('TWO')]);
++  });
++});
 diff --git a/src/lib/ssrf.ts b/src/lib/ssrf.ts
 index fa19b05..283a489 100644
 --- a/src/lib/ssrf.ts
@@ -1203,10 +1918,18 @@ index a67b5d8..1559b5d 100644
  
  describe('可撤销删除与订阅同步状态', () => {
 diff --git a/src/lib/store.ts b/src/lib/store.ts
-index 09d37d0..87a6206 100644
+index 09d37d0..c9d6662 100644
 --- a/src/lib/store.ts
 +++ b/src/lib/store.ts
-@@ -448,22 +448,27 @@ export const useAppStore = create<AppState>()(
+@@ -8,6 +8,7 @@ import { migrateSkipMarks, type SkipMark, type SkipSegment } from './skip-marks'
+ import { isQualityEntryFresh, mergeQualityEntries, qualityKey } from './quality';
+ import { clearLiveProbeResultsDb, loadLiveProbeResults, saveLiveProbeResults } from './db';
+ import { PERSIST_KEY, createThrottledStorage, subscribePersistChanges } from './persist-storage';
++import { withBasePath } from './base-path';
+ 
+ /**
+  * 全局设置（zustand + localStorage 持久化）。
+@@ -448,22 +449,27 @@ export const useAppStore = create<AppState>()(
  
        removeSubscription: (url) => {
          const prefix = subKeyPrefix(url);
@@ -1246,7 +1969,7 @@ index 09d37d0..87a6206 100644
            liveSelectedUrls: get().liveSelectedUrls.filter((u) => !orphanUrls.has(u)),
            // 收藏的频道是用户主动留下的，删除订阅时保留；其余残留状态一并清理
            liveRecent: get().liveRecent.filter((r) => !r.sourceUrl || !orphanUrls.has(r.sourceUrl)),
-@@ -609,10 +614,11 @@ export const useAppStore = create<AppState>()(
+@@ -609,10 +615,11 @@ export const useAppStore = create<AppState>()(
        setLiveEnvSources: (list) => {
          // 预置直播源首次出现时自动启用；用户此后停用不会被反复勾回
          const seen = new Set(get().liveEnvKeysSeen);
@@ -1259,6 +1982,140 @@ index 09d37d0..87a6206 100644
            liveSelectedUrls: [...get().liveSelectedUrls, ...freshUrls],
          });
        },
+@@ -1086,3 +1093,133 @@ export function isInDisabledSubscription(
+     (s) => s.enabled === false && keyBelongsToSubscription(key, subKeyPrefix(s.url))
+   );
+ }
++
++// —— 服务端持久化：数据源跨设备同步 ——
++// 客户端设置（采集站 / 勾选 / 订阅 / 直播源）默认只存浏览器 localStorage，
++// 换无痕窗口或新电脑就是空的。这里把它们同步到飞牛数据目录的 sources.json，
++// 任何登录设备首次打开都自动恢复。
++
++/** 跨设备同步的五类数据源字段（设置类偏好仍只走 localStorage） */
++interface SourceSyncPayload {
++  customAPIs: SourceConfig[];
++  selectedKeys: string[];
++  subscriptions: SourceSubscription[];
++  liveSubscriptions: LiveSubscription[];
++  liveSelectedUrls: string[];
++}
++
++function sourceSyncPayload(s: AppState): SourceSyncPayload {
++  return {
++    customAPIs: s.customAPIs,
++    selectedKeys: s.selectedKeys,
++    subscriptions: s.subscriptions,
++    liveSubscriptions: s.liveSubscriptions,
++    liveSelectedUrls: s.liveSelectedUrls,
++  };
++}
++
++/** 把服务端/本地数据归一化为同一形态，供快照比较 */
++function normalizeSourceSyncPayload(raw: Record<string, unknown> | null | undefined): SourceSyncPayload {
++  return {
++    customAPIs: Array.isArray(raw?.customAPIs) ? (raw.customAPIs as SourceConfig[]) : [],
++    selectedKeys: Array.isArray(raw?.selectedKeys) ? (raw.selectedKeys as string[]) : [],
++    subscriptions: Array.isArray(raw?.subscriptions) ? (raw.subscriptions as SourceSubscription[]) : [],
++    liveSubscriptions: Array.isArray(raw?.liveSubscriptions)
++      ? (raw.liveSubscriptions as LiveSubscription[])
++      : [],
++    liveSelectedUrls: Array.isArray(raw?.liveSelectedUrls) ? (raw.liveSelectedUrls as string[]) : [],
++  };
++}
++
++let syncTimer: ReturnType<typeof setTimeout> | null = null;
++/**
++ * 首轮从服务端恢复成功（GET /api/config 返回 2xx）之前禁止回写。
++ * 之前用「空态不保存」挡空写，但挡不住不完整状态：新设备登录时 applyEnvPresets
++ * 的预置订阅、rehydrate 后的任何 store 变化都会触发 POST，在 restore 完成前把
++ * 本地部分状态覆盖到服务端（DEFAULT_SUBSCRIPTIONS 场景下会永久丢云端配置，
++ * 因为预置订阅同时让 restore 的「本地非空则跳过」误命中）；而用户主动清空全部
++ * 数据源又被空态守卫拦下、永远同步不出去。现在以「是否完成首轮恢复」作为唯一闸门，
++ * 恢复完成后本地（含清空）即是权威。
++ */
++let sourceSyncArmed = false;
++/** 最近一次与服务端一致（或已成功写入）的快照，避免无变化的重复 POST */
++let lastSyncedSnapshot: string | null = null;
++/**
++ * 串行化写入：同一时刻只允许一个 POST 在途，期间的新变更合并为「本次完成后再写
++ * 最新快照」，避免两个并发 POST 乱序落盘把旧状态写在后面。
++ */
++let syncInFlight = false;
++let syncQueued = false;
++
++/** 防抖保存：状态变化后 800ms 落盘一次（避免高频写） */
++export function syncSourcesToServer(): void {
++  if (!sourceSyncArmed) return;
++  if (syncTimer) clearTimeout(syncTimer);
++  syncTimer = setTimeout(() => {
++    syncTimer = null;
++    void flushSourcesToServer();
++  }, 800);
++}
++
++async function flushSourcesToServer(): Promise<void> {
++  if (!sourceSyncArmed) return;
++  if (syncInFlight) {
++    syncQueued = true;
++    return;
++  }
++  const body = JSON.stringify(sourceSyncPayload(useAppStore.getState()));
++  if (body === lastSyncedSnapshot) return;
++  syncInFlight = true;
++  try {
++    const res = await fetch(withBasePath('/api/config'), {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json' },
++      body,
++      signal: AbortSignal.timeout(15000),
++    });
++    if (res.ok) {
++      lastSyncedSnapshot = body;
++    } else if (res.status === 401 || res.status === 503) {
++      // 会话失效：停止回写，等重新登录后 restoreSourcesFromServer 再次武装
++      sourceSyncArmed = false;
++    }
++  } catch {
++    /* 网络失败静默，下次变化再试 */
++  } finally {
++    syncInFlight = false;
++    if (syncQueued) {
++      syncQueued = false;
++      void flushSourcesToServer();
++    }
++  }
++}
++
++/** 从服务端恢复数据源（登录后 / 首屏挂载时调用；服务端有数据且本地为空则恢复）。
++ *  只有成功读到服务端状态（2xx）后才启用后续回写，见 sourceSyncArmed。 */
++export async function restoreSourcesFromServer(): Promise<void> {
++  try {
++    const res = await fetch(withBasePath('/api/config'));
++    if (!res.ok) return;
++    const json = (await res.json()) as { data?: Record<string, unknown> | null };
++    const server = normalizeSourceSyncPayload(json.data);
++    const serverSnapshot = JSON.stringify(server);
++    const s = useAppStore.getState();
++    // 仅在本地没有用户数据源时恢复：避免服务端旧数据冲掉本机已有配置
++    // （本机配置会由下方回写逻辑上传，正常不会落后）
++    const localHasSources =
++      s.customAPIs.length > 0 || s.subscriptions.length > 0 || s.liveSubscriptions.length > 0;
++    if (json.data && !localHasSources) {
++      useAppStore.setState({ ...server });
++    }
++    // 首轮恢复已完成：此后本地状态（包括用户主动清空全部源）都是权威，
++    // 变化会经 syncSourcesToServer 防抖回写。
++    sourceSyncArmed = true;
++    lastSyncedSnapshot = serverSnapshot;
++    if (JSON.stringify(sourceSyncPayload(useAppStore.getState())) !== serverSnapshot) {
++      // 本地与服务端不一致（本地已有数据，或本地为升级前存量）：安排上传
++      syncSourcesToServer();
++    }
++  } catch {
++    /* 服务端不可达时保持本地状态；不武装回写，避免误覆盖 */
++  }
++}
 diff --git a/src/lib/video-cache.ts b/src/lib/video-cache.ts
 index d19ce57..1b543d1 100644
 --- a/src/lib/video-cache.ts
